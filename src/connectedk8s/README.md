@@ -20,6 +20,14 @@ az connectedk8s connect \
     --location eastus
 ```
 
+Pre-onboarding diagnostic Job watches retry transient startup failures up to twice,
+with 1- and 2-second delays. Retries apply only before the first watch event and
+cover API statuses 429, 500, 502, 503, and 504, connection failures, and timeouts.
+Retries and delays share a 180-second watch budget; subsequent requests use the
+remaining timeout. Authentication, authorization, and certificate errors are not
+retried, nor are failures after an event has been received. Retry warnings and
+final failure telemetry include diagnostic context.
+
 ##### Show connected kubernetes cluster
 ```
 az connectedk8s show \

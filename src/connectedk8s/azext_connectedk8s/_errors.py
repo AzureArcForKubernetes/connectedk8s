@@ -271,6 +271,13 @@ CONTAINER_INSIGHTS_CONFIGMAP_READ_FAILED = _define(
     fault_type=consts.Container_Insights_ConfigMap_Read_Fault_Type,
     az_error_cls=ValidationError,
 )
+ONBOARDING_IDENTITY_INVALID = _define(
+    code="AZK8S0212",
+    name="OnboardingIdentityInvalid",
+    description="The stored onboarding identity is invalid or does not match the target Azure resource.",
+    fault_type=consts.Onboarding_Identity_Invalid_Fault_Type,
+    az_error_cls=ValidationError,
+)
 
 # Network & Connectivity (AZK8S0300-AZK8S0399)
 DATA_PLANE_HEALTH_CHECK_FAILED = _define(
@@ -674,6 +681,7 @@ ALL_ERRORS: tuple[ArcError, ...] = (
     LINUX_NODE_NOT_FOUND,
     CLUSTER_ROLE_BINDING_CREATE_FORBIDDEN,
     AZURE_ARC_AUTHENTICATION_CONFIGURATION_FAILED,
+    ONBOARDING_IDENTITY_INVALID,
     CONFIGMAP_WRITE_FAILED,
     CONTAINER_INSIGHTS_CONFIGMAP_READ_FAILED,
     LINUX_NODE_NOT_READY,
