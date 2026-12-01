@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
+from base64 import b64decode
 from dataclasses import dataclass
 from subprocess import PIPE, Popen
 from typing import TYPE_CHECKING, Any
@@ -2334,15 +2335,19 @@ def ensure_arc_namespace_with_helm_metadata(
         try:
             api_instance.create_namespace(ns_body)
         except ApiException as create_ex:
-            kubernetes_exception_handler(
-                create_ex,
-                errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED.fault_type,
-                error_message=f"Unable to create namespace '{consts.Arc_Namespace}'",
-                summary=f"Unable to create namespace '{consts.Arc_Namespace}'",
-                arc_error=errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
-                cmd=cmd,
-            )
-        return
+            if create_ex.status != 409:
+                kubernetes_exception_handler(
+                    create_ex,
+                    errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED.fault_type,
+                    error_message=f"Unable to create namespace '{consts.Arc_Namespace}'",
+                    summary=f"Unable to create namespace '{consts.Arc_Namespace}'",
+                    arc_error=errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
+                    cmd=cmd,
+                )
+                raise
+            existing_ns = ns_body
+        else:
+            return
 
     # Namespace exists; merge in the Helm adoption metadata so helm can manage it.
     metadata = existing_ns.metadata or kube_client.V1ObjectMeta()
@@ -2370,21 +2375,63 @@ def ensure_arc_namespace_with_helm_metadata(
         )
 
 
+def get_onboarding_private_key(
+    cmd: CLICommand | None = None,
+    resource_id: str | None = None,
+) -> str | None:
+    try:
+        secret = kube_client.CoreV1Api().read_namespaced_secret(
+            consts.Onboarding_PrivateKey_Secret_Name, consts.Arc_Namespace
+        )
+    except ApiException as ex:
+        if ex.status == 404:
+            return None
+        kubernetes_exception_handler(
+            ex,
+            errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED.fault_type,
+            summary="Unable to read onboarding private key secret",
+            error_message="Unable to read the onboarding private key secret",
+            arc_error=errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
+            cmd=cmd,
+        )
+        raise
+
+    annotations = secret.metadata.annotations or {} if secret.metadata else {}
+    stored_resource_id = annotations.get(consts.Onboarding_Resource_Id_Annotation)
+    if (
+        resource_id
+        and stored_resource_id
+        and stored_resource_id.lower() != resource_id.lower()
+    ):
+        raise report_connectedk8s_error(
+            cmd,
+            errors.ONBOARDING_IDENTITY_INVALID,
+            user_fault=True,
+            details="The onboarding secret is bound to a different Azure resource. Retry with the original subscription, resource group and cluster name.",
+        )
+    try:
+        encoded_key = (secret.data or {})[consts.Onboarding_PrivateKey_Secret_Data_Key]
+        return b64decode(encoded_key, validate=True).decode("utf-8")
+    except (KeyError, TypeError, ValueError):
+        raise report_connectedk8s_error(
+            cmd,
+            errors.ONBOARDING_IDENTITY_INVALID,
+            details="The onboarding secret does not contain a valid encoded private key. The existing secret has not been changed.",
+        ) from None
+
+
 def inject_onboarding_private_key_secret(
     private_key_pem: str,
     cmd: CLICommand | None = None,
-) -> None:
+    resource_id: str | None = None,
+) -> str:
     """
-    Pre-create the onboarding private key as a Kubernetes Secret so the agents
-    can consume it without ever exposing it through helm values. The namespace
-    and secret are annotated/labeled for Helm adoption so the chart can manage
-    them on subsequent upgrades.
-
-    This MUST be called before ``helm install`` so that the cluster never sits
-    in a state where the private key is missing (which would leave it stuck in
-    a disconnected state since the Cluster Identity Operator depends on this
-    secret to fetch identity certificates from HIS).
+    Create the onboarding Secret if absent and return the persisted private key.
+    Callers must use the returned identity for ARM, including after a create race.
     """
+    stored_key = get_onboarding_private_key(cmd=cmd, resource_id=resource_id)
+    if stored_key is not None:
+        return stored_key
     print(
         f"Step: {get_utctimestring()}: Pre-creating onboarding private key "
         f"secret '{consts.Onboarding_PrivateKey_Secret_Name}' in namespace "
@@ -2393,15 +2440,18 @@ def inject_onboarding_private_key_secret(
     ensure_arc_namespace_with_helm_metadata(cmd)
 
     api_instance = kube_client.CoreV1Api()
+    annotations = {
+        "meta.helm.sh/release-name": consts.Helm_Release_Name,
+        "meta.helm.sh/release-namespace": consts.Release_Install_Namespace,
+    }
+    if resource_id is not None:
+        annotations[consts.Onboarding_Resource_Id_Annotation] = resource_id
     secret_body = kube_client.V1Secret(
         metadata=kube_client.V1ObjectMeta(
             name=consts.Onboarding_PrivateKey_Secret_Name,
             namespace=consts.Arc_Namespace,
             labels={"app.kubernetes.io/managed-by": "Helm"},
-            annotations={
-                "meta.helm.sh/release-name": consts.Helm_Release_Name,
-                "meta.helm.sh/release-namespace": consts.Release_Install_Namespace,
-            },
+            annotations=annotations,
         ),
         type="Opaque",
         string_data={consts.Onboarding_PrivateKey_Secret_Data_Key: private_key_pem},
@@ -2423,33 +2473,20 @@ def inject_onboarding_private_key_secret(
                 arc_error=errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
                 cmd=cmd,
             )
-            return
-        # Secret already exists - patch its contents
-        # so the cluster always uses a private key matching the public key in ARM
-        try:
-            api_instance.patch_namespaced_secret(
-                consts.Onboarding_PrivateKey_Secret_Name,
-                consts.Arc_Namespace,
-                secret_body,
+            raise
+        stored_key = get_onboarding_private_key(cmd=cmd, resource_id=resource_id)
+        if stored_key is None:
+            raise report_connectedk8s_error(
+                cmd,
+                errors.ONBOARDING_IDENTITY_INVALID,
+                details="The onboarding secret disappeared during creation. Retry onboarding without changing the existing Azure resource.",
             )
-        except ApiException as patch_ex:
-            kubernetes_exception_handler(
-                patch_ex,
-                errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED.fault_type,
-                error_message=(
-                    "Unable to update existing onboarding private key secret "
-                    f"'{consts.Onboarding_PrivateKey_Secret_Name}' in namespace "
-                    f"'{consts.Arc_Namespace}'"
-                ),
-                summary="Unable to update onboarding private key secret",
-                arc_error=errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
-                cmd=cmd,
-            )
+        return stored_key
+    return private_key_pem
 
 
-# DO NOT use this method for re-put scenarios. This method involves new NS creation for helm
-# release. For re-put scenarios, brownfield scenario needs to be handled where helm release
-# still stays in default NS
+# Only use for new or resumed onboarding. Established reconnects must preserve
+# the existing release namespace, including legacy releases in the default NS.
 # pylint: disable=too-many-locals
 # Multiple local variables needed for helm release configuration and installation
 def helm_install_release(
@@ -2796,6 +2833,22 @@ def get_release_namespace(
     release_name: str = "azure-arc",
     cmd: CLICommand | None = None,
 ) -> str | None:
+    release = get_helm_release(
+        kube_config, kube_context, helm_client_location, release_name, cmd=cmd
+    )
+    if release is None:
+        return None
+    namespace: str = release["namespace"]
+    return namespace
+
+
+def get_helm_release(
+    kube_config: str | None,
+    kube_context: str | None,
+    helm_client_location: str,
+    release_name: str = "azure-arc",
+    cmd: CLICommand | None = None,
+) -> dict[str, Any] | None:
     print(f"Step: {get_utctimestring()}: Get namespace of release: {release_name}")
     cmd_helm_release = [
         helm_client_location,
@@ -2835,8 +2888,8 @@ def get_release_namespace(
         return None
     for release in output_helm_release_dict:
         if release["name"] == release_name:
-            namespace: str = release["namespace"]
-            return namespace
+            result: dict[str, Any] = release
+            return result
     return None
 
 

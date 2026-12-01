@@ -270,6 +270,13 @@ KUBERNETES_PRIVATE_KEY_INJECTION_FAILED = _define(
     fault_type_aliases=(consts.Inject_PrivateKey_Secret_Fault_Type,),
     az_error_cls=CLIInternalError,
 )
+ONBOARDING_IDENTITY_INVALID = _define(
+    code="AZK8S0210",
+    name="OnboardingIdentityInvalid",
+    description="The stored onboarding identity is invalid or does not match the target Azure resource.",
+    fault_type=consts.Onboarding_Identity_Invalid_Fault_Type,
+    az_error_cls=ValidationError,
+)
 
 # Network & Connectivity (AZK8S0300-AZK8S0399)
 DATA_PLANE_HEALTH_CHECK_FAILED = _define(
@@ -673,6 +680,7 @@ ALL_ERRORS: tuple[ArcError, ...] = (
     LINUX_NODE_NOT_FOUND,
     CLUSTER_ROLE_BINDING_CREATE_FORBIDDEN,
     KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
+    ONBOARDING_IDENTITY_INVALID,
     KUBERNETES_CONFIGURATION_LOAD_FAILED,
     CONFIGMAP_WRITE_FAILED,
     LINUX_NODE_NOT_READY,

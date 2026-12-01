@@ -21,6 +21,9 @@ from azure.cli.core.azclierror import (
     ValidationError,
 )
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
+from Crypto.Hash import SHA256
+from Crypto.PublicKey import RSA
+from Crypto.Signature import pkcs1_15
 from kubernetes.client.exceptions import ApiException
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
@@ -912,6 +915,7 @@ def test_check_kube_connection_forwards_command_context(monkeypatch):
 def test_private_key_injection_forwards_command_context(monkeypatch):
     cmd = MagicMock()
     api_instance = MagicMock()
+    api_instance.read_namespaced_secret.side_effect = ApiException(status=404)
     api_instance.create_namespaced_secret.side_effect = ApiException(status=403)
     exception_handler = MagicMock(side_effect=ValidationError("reported"))
     monkeypatch.setattr(
@@ -932,9 +936,23 @@ def test_private_key_injection_forwards_command_context(monkeypatch):
     assert exception_handler.call_args.kwargs["cmd"] is cmd
 
 
-def test_private_key_injection_patches_existing_secret(monkeypatch):
+@pytest.mark.parametrize("create_race", [False, True])
+def test_private_key_injection_preserves_existing_secret(monkeypatch, create_race):
     api_instance = MagicMock()
     api_instance.create_namespaced_secret.side_effect = ApiException(status=409)
+    existing_secret = SimpleNamespace(
+        metadata=SimpleNamespace(annotations={}),
+        data={
+            consts.Onboarding_PrivateKey_Secret_Data_Key: b64encode(
+                b"existing-key"
+            ).decode()
+        },
+    )
+    api_instance.read_namespaced_secret.side_effect = (
+        [ApiException(status=404), existing_secret]
+        if create_race
+        else [existing_secret]
+    )
     monkeypatch.setattr(
         custom.utils,
         "ensure_arc_namespace_with_helm_metadata",
@@ -946,20 +964,125 @@ def test_private_key_injection_patches_existing_secret(monkeypatch):
         MagicMock(return_value=api_instance),
     )
 
-    custom.utils.inject_onboarding_private_key_secret("private-key")
-
-    api_instance.patch_namespaced_secret.assert_called_once()
-    name, namespace, body = api_instance.patch_namespaced_secret.call_args.args
-    assert name == consts.Onboarding_PrivateKey_Secret_Name
-    assert namespace == consts.Arc_Namespace
-    assert body.string_data == {
-        consts.Onboarding_PrivateKey_Secret_Data_Key: "private-key"
-    }
-    assert body.metadata.labels == {"app.kubernetes.io/managed-by": "Helm"}
-    assert body.metadata.annotations["meta.helm.sh/release-name"] == (
-        consts.Helm_Release_Name
+    assert (
+        custom.utils.inject_onboarding_private_key_secret("private-key")
+        == "existing-key"
     )
+
+    if create_race:
+        api_instance.create_namespaced_secret.assert_called_once()
+    else:
+        api_instance.create_namespaced_secret.assert_not_called()
+    api_instance.patch_namespaced_secret.assert_not_called()
     api_instance.replace_namespaced_secret.assert_not_called()
+
+
+def test_onboarding_key_secret_round_trip_preserves_identity(
+    proxy_command_environment, onboarding_key_pair
+):
+    env = proxy_command_environment
+    original_pem = custom.get_private_key(onboarding_key_pair)
+    original_public_key = custom.get_public_key(onboarding_key_pair)
+    cmd = env.cmd
+
+    assert (
+        custom.utils.inject_onboarding_private_key_secret(
+            original_pem, cmd=cmd, resource_id=env.cluster.id
+        )
+        == original_pem
+    )
+
+    for _ in range(3):
+        retrieved_pem = custom.utils.get_onboarding_private_key(
+            cmd=cmd, resource_id=env.cluster.id
+        )
+        assert retrieved_pem == original_pem
+        retrieved_key = custom._load_onboarding_key_pair(retrieved_pem, cmd)
+        arm_public_key = custom.get_public_key(retrieved_key)
+        assert arm_public_key == original_public_key
+        decoded_public_key = RSA.import_key(b64decode(arm_public_key))
+        assert (decoded_public_key.n, decoded_public_key.e) == (
+            onboarding_key_pair.n,
+            onboarding_key_pair.e,
+        )
+        digest = SHA256.new(b"onboarding identity round-trip")
+        signature = pkcs1_15.new(retrieved_key).sign(digest)
+        pkcs1_15.new(decoded_public_key).verify(digest, signature)
+
+    env.api.create_namespaced_secret.assert_called_once()
+    env.api.patch_namespaced_secret.assert_not_called()
+    env.api.replace_namespaced_secret.assert_not_called()
+
+
+@pytest.mark.parametrize("pkcs,line_ending", [(1, "\n"), (1, "\r\n"), (8, "\n")])
+def test_stored_key_encoding_does_not_change_arm_identity(
+    monkeypatch, onboarding_key_pair, pkcs, line_ending
+):
+    private_key_pem = onboarding_key_pair.export_key(format="PEM", pkcs=pkcs).decode()
+    private_key_pem = private_key_pem.replace("\n", line_ending)
+    api = MagicMock()
+    api.read_namespaced_secret.return_value = custom.kube_client.V1Secret(
+        data={
+            consts.Onboarding_PrivateKey_Secret_Data_Key: b64encode(
+                private_key_pem.encode()
+            ).decode()
+        }
+    )
+    monkeypatch.setattr(custom.utils.kube_client, "CoreV1Api", lambda: api)
+
+    retrieved_pem = custom.utils.get_onboarding_private_key()
+    assert retrieved_pem == private_key_pem
+    retrieved_key = custom._load_onboarding_key_pair(
+        retrieved_pem, _cmd_without_arm_id()
+    )
+    assert custom.get_public_key(retrieved_key) == custom.get_public_key(
+        onboarding_key_pair
+    )
+
+    api.create_namespaced_secret.assert_not_called()
+    api.patch_namespaced_secret.assert_not_called()
+    api.replace_namespaced_secret.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "data", [None, {}, {"privateKey": "not-base64!"}, {"privateKey": "/w=="}]
+)
+def test_stored_onboarding_key_rejects_invalid_data(monkeypatch, data):
+    api = MagicMock()
+    api.read_namespaced_secret.return_value = SimpleNamespace(metadata=None, data=data)
+    monkeypatch.setattr(custom.utils.kube_client, "CoreV1Api", lambda: api)
+
+    with pytest.raises(ValidationError, match="OnboardingIdentityInvalid"):
+        custom.utils.get_onboarding_private_key()
+
+    api.create_namespaced_secret.assert_not_called()
+    api.patch_namespaced_secret.assert_not_called()
+
+
+@pytest.mark.parametrize("public_only", [False, True])
+def test_stored_onboarding_key_requires_private_rsa_key(
+    onboarding_key_pair, public_only
+):
+    key = (
+        onboarding_key_pair.publickey().export_key().decode()
+        if public_only
+        else "private-key-sentinel"
+    )
+    with pytest.raises(ValidationError, match="OnboardingIdentityInvalid") as raised:
+        custom._load_onboarding_key_pair(key, _cmd_without_arm_id())
+    assert key not in str(raised.value)
+
+
+def test_onboarding_namespace_creation_accepts_a_concurrent_creator(monkeypatch):
+    api = MagicMock()
+    api.read_namespace.side_effect = ApiException(status=404)
+    api.create_namespace.side_effect = ApiException(status=409)
+    monkeypatch.setattr(custom.utils.kube_client, "CoreV1Api", lambda: api)
+
+    custom.utils.ensure_arc_namespace_with_helm_metadata()
+
+    api.patch_namespace.assert_called_once()
+    assert api.patch_namespace.call_args.args[0] == consts.Arc_Namespace
 
 
 def test_namespace_cleanup_transient_lookup_failure_is_not_reported(monkeypatch):
@@ -1369,6 +1492,7 @@ def test_private_key_failure_retains_status_and_emits_one_fault(monkeypatch, sta
         custom.utils, "ensure_arc_namespace_with_helm_metadata", MagicMock()
     )
     api = MagicMock()
+    api.read_namespaced_secret.side_effect = ApiException(status=404)
     api.create_namespaced_secret.side_effect = ApiException(status=status)
     monkeypatch.setattr(
         custom.utils.kube_client, "CoreV1Api", MagicMock(return_value=api)
@@ -2157,8 +2281,13 @@ def test_empty_proxy_range_is_only_written_when_explicit(explicit):
         assert settings == protected == redacted == {}
 
 
+@pytest.fixture(scope="module")
+def onboarding_key_pair():
+    return RSA.generate(1024)
+
+
 @pytest.fixture
-def proxy_command_environment(monkeypatch):
+def proxy_command_environment(monkeypatch, onboarding_key_pair):
     cluster = SimpleNamespace(
         kind=None,
         id="/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Kubernetes/connectedClusters/cluster",
@@ -2167,7 +2296,7 @@ def proxy_command_environment(monkeypatch):
         distribution="generic",
         infrastructure="generic",
         agent_version="1.35.3",
-        agent_public_key_certificate="test-public-key",
+        agent_public_key_certificate=custom.get_public_key(onboarding_key_pair),
         identity=SimpleNamespace(principal_id="test-principal"),
     )
     dp_payload = SimpleNamespace()
@@ -2189,9 +2318,7 @@ def proxy_command_environment(monkeypatch):
         "connected_cluster_exists": False,
         "resource_group_exists": True,
         "crd_cleanup_force_delete": None,
-        "_generate_key_pair": MagicMock(),
-        "get_public_key": "test-public-key",
-        "get_private_key": "test-private-key",
+        "_generate_key_pair": onboarding_key_pair,
         "check_cl_registration_and_get_oid": (False, None),
         "validate_release_namespace": "azure-arc",
         "get_all_helm_values": {},
@@ -2212,11 +2339,11 @@ def proxy_command_environment(monkeypatch):
         "add_connectedk8s_telemetry_event": None,
         "validate_connect_rp_location": None,
         "get_release_namespace": None,
+        "get_helm_release": None,
         "get_helm_values": helm_dp,
         "health_check_dp": True,
         "get_helm_registry": helm_dp["repositoryPath"],
         "get_chart_path": "chart",
-        "inject_onboarding_private_key_secret": None,
         "helm_install_release": None,
         "helm_update_agent": None,
         "update_gateway_cluster_link": None,
@@ -2229,6 +2356,28 @@ def proxy_command_environment(monkeypatch):
                 create_autospec(getattr(module, name), return_value=result),
             )
     api = MagicMock()
+    secrets = {}
+
+    def read_secret(name, namespace):
+        if (namespace, name) not in secrets:
+            raise ApiException(status=404)
+        return secrets[namespace, name]
+
+    def create_secret(namespace, body):
+        key = (namespace, body.metadata.name)
+        if key in secrets:
+            raise ApiException(status=409)
+        secrets[key] = custom.kube_client.V1Secret(
+            metadata=body.metadata,
+            data={
+                name: b64encode(value.encode()).decode()
+                for name, value in body.string_data.items()
+            },
+        )
+        return secrets[key]
+
+    api.read_namespaced_secret.side_effect = read_secret
+    api.create_namespaced_secret.side_effect = create_secret
     api.read_namespaced_config_map.return_value = SimpleNamespace(
         data={
             "AZURE_RESOURCE_GROUP": "rg",
@@ -2257,7 +2406,231 @@ def proxy_command_environment(monkeypatch):
         cluster=cluster,
         dp_payload=dp_payload,
         helm_dp=helm_dp,
+        api=api,
+        secrets=secrets,
     )
+
+
+@pytest.mark.parametrize(
+    "failure_point",
+    [
+        "secret",
+        "arm-response",
+        "health_check_dp",
+        "get_helm_values",
+        "get_chart_path",
+        "helm_install_release",
+    ],
+)
+def test_connect_retry_reuses_persisted_identity(
+    proxy_command_environment, failure_point
+):
+    env = proxy_command_environment
+    resource_exists = False
+    fail_arm_response = failure_point == "arm-response"
+    created_secret = env.api.create_namespaced_secret.side_effect
+    key = (consts.Arc_Namespace, consts.Onboarding_PrivateKey_Secret_Name)
+    private_key = custom.get_private_key(custom._generate_key_pair.return_value)
+
+    def put_resource(_cmd, _client, _rg, _name, payload, _no_wait, *, operation):
+        nonlocal resource_exists, fail_arm_response
+        assert b64decode(env.secrets[key].data["privateKey"]).decode() == private_key
+        assert (
+            payload.agent_public_key_certificate
+            == env.cluster.agent_public_key_certificate
+        )
+        assert operation == ("update" if resource_exists else "create")
+        resource_exists = True
+        if fail_arm_response:
+            fail_arm_response = False
+            raise ValidationError("ARM response lost")
+        return env.dp_payload, env.cluster
+
+    custom.connected_cluster_exists.side_effect = lambda *_args: resource_exists
+    custom.put_cc_resource.side_effect = put_resource
+    if failure_point == "secret":
+        env.api.create_namespaced_secret.side_effect = ApiException(status=403)
+    elif failure_point != "arm-response":
+        getattr(custom.utils, failure_point).side_effect = ValidationError(
+            "onboarding interrupted"
+        )
+
+    with pytest.raises(AzCLIError):
+        custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
+
+    if failure_point == "secret":
+        custom.put_cc_resource.assert_not_called()
+        assert not env.secrets
+    else:
+        assert (
+            env.secrets[key].metadata.annotations[
+                consts.Onboarding_Resource_Id_Annotation
+            ]
+            == env.cluster.id
+        )
+        env.api.create_namespaced_secret.assert_called_once()
+    generated_keys = custom._generate_key_pair.call_count
+    env.api.create_namespaced_secret.side_effect = created_secret
+    if failure_point == "helm_install_release":
+        custom.utils.get_helm_release.return_value = {
+            "namespace": consts.Release_Install_Namespace,
+            "status": "failed",
+        }
+    for name in (
+        "health_check_dp",
+        "get_helm_values",
+        "get_chart_path",
+        "helm_install_release",
+    ):
+        getattr(custom.utils, name).side_effect = None
+
+    assert (
+        custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster") is env.cluster
+    )
+    assert custom._generate_key_pair.call_count == generated_keys + (
+        failure_point == "secret"
+    )
+    assert custom.utils.helm_install_release.call_args.args[5] == private_key
+    env.api.patch_namespaced_secret.assert_not_called()
+    env.api.replace_namespaced_secret.assert_not_called()
+    assert custom.crd_cleanup_force_delete.call_count == 1 + (failure_point == "secret")
+
+
+def test_healthy_reconnect_does_not_change_onboarding_identity(
+    proxy_command_environment,
+):
+    env = proxy_command_environment
+    custom.utils.get_helm_release.return_value = {
+        "namespace": consts.Release_Install_Namespace,
+        "status": "deployed",
+    }
+    custom.connected_cluster_exists.return_value = True
+
+    assert (
+        custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster") is env.cluster
+    )
+
+    custom._generate_key_pair.assert_not_called()
+    env.api.read_namespaced_secret.assert_not_called()
+    env.api.create_namespaced_secret.assert_not_called()
+    custom.utils.helm_install_release.assert_not_called()
+
+
+@pytest.mark.parametrize("agent_version,legacy", [("1.35.2", True), ("1.35.3", False)])
+def test_connect_persists_identity_before_arm_for_all_chart_versions(
+    proxy_command_environment, agent_version, legacy
+):
+    env = proxy_command_environment
+    env.helm_dp["repositoryPath"] = f"example.invalid/arc:{agent_version}"
+
+    def put_resource(*args, **_kwargs):
+        secret = env.secrets[
+            consts.Arc_Namespace, consts.Onboarding_PrivateKey_Secret_Name
+        ]
+        key_pair = RSA.import_key(b64decode(secret.data["privateKey"]))
+        assert args[4].agent_public_key_certificate == custom.get_public_key(key_pair)
+        return env.dp_payload, env.cluster
+
+    custom.put_cc_resource.side_effect = put_resource
+    custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
+
+    assert (
+        custom.utils.helm_install_release.call_args.kwargs[
+            "inject_private_key_via_helm"
+        ]
+        is legacy
+    )
+
+
+def test_connect_uses_winning_identity_after_secret_creation_race(
+    proxy_command_environment,
+):
+    env = proxy_command_environment
+    winner = RSA.generate(1024)
+    winning_private_key = custom.get_private_key(winner)
+    env.cluster.agent_public_key_certificate = custom.get_public_key(winner)
+    create_secret = env.api.create_namespaced_secret.side_effect
+
+    def concurrent_create(namespace, body):
+        body.string_data["privateKey"] = winning_private_key
+        create_secret(namespace, body)
+        raise ApiException(status=409)
+
+    env.api.create_namespaced_secret.side_effect = concurrent_create
+    custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
+
+    assert custom.put_cc_resource.call_args.args[
+        4
+    ].agent_public_key_certificate == custom.get_public_key(winner)
+    assert custom.utils.helm_install_release.call_args.args[5] == winning_private_key
+    env.api.patch_namespaced_secret.assert_not_called()
+
+
+@pytest.mark.parametrize("has_secret", [False, True])
+def test_connect_does_not_replace_an_unmatched_arm_identity(
+    proxy_command_environment, has_secret
+):
+    env = proxy_command_environment
+    if has_secret:
+        custom.utils.inject_onboarding_private_key_secret(
+            custom.get_private_key(custom._generate_key_pair.return_value),
+            resource_id=env.cluster.id,
+        )
+    env.api.create_namespaced_secret.reset_mock()
+    custom.connected_cluster_exists.return_value = True
+    env.cluster.agent_public_key_certificate = "different-public-key"
+
+    with pytest.raises(
+        ArgumentUsageError, match="ConnectedClusterResourceAlreadyExists"
+    ):
+        custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
+
+    custom._generate_key_pair.assert_not_called()
+    custom.put_cc_resource.assert_not_called()
+    env.api.create_namespaced_secret.assert_not_called()
+    env.api.patch_namespaced_secret.assert_not_called()
+
+
+def test_connect_preserves_identity_target_binding(proxy_command_environment):
+    env = proxy_command_environment
+    custom.utils.inject_onboarding_private_key_secret(
+        custom.get_private_key(custom._generate_key_pair.return_value),
+        resource_id=env.cluster.id,
+    )
+
+    with pytest.raises(ValidationError, match="bound to a different Azure resource"):
+        custom.create_connectedk8s(env.cmd, env.client, "different-rg", "cluster")
+
+    custom.put_cc_resource.assert_not_called()
+    custom._generate_key_pair.assert_not_called()
+    env.api.patch_namespaced_secret.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
+def test_connect_secret_read_errors_stop_before_arm(proxy_command_environment, status):
+    env = proxy_command_environment
+    env.api.read_namespaced_secret.side_effect = ApiException(status=status)
+
+    with pytest.raises(AzCLIError, match="KubernetesPrivateKeyInjectionFailed"):
+        custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
+
+    custom.put_cc_resource.assert_not_called()
+    custom._generate_key_pair.assert_not_called()
+    env.api.create_namespaced_secret.assert_not_called()
+
+
+def test_connect_does_not_persist_identity_when_prechecks_fail(
+    proxy_command_environment,
+):
+    env = proxy_command_environment
+    custom.utils.can_create_clusterrolebindings.return_value = False
+
+    with pytest.raises(ValidationError, match="ClusterRoleBindingCreateForbidden"):
+        custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
+
+    custom.put_cc_resource.assert_not_called()
+    custom._generate_key_pair.assert_not_called()
+    env.api.create_namespaced_secret.assert_not_called()
 
 
 def _assert_arc_helm_payload(payload, no_proxy, user_no_proxy):
@@ -2536,7 +2909,10 @@ def test_existing_cluster_preserves_arc_while_replacing_the_range(
     custom.get_all_helm_values.return_value = _owned_arc_values("192.168.0.0/16")
     env.helm_dp["helmValuesContent"]["global.noProxy"] = "redacted:proxy:no_proxy"
     if command == "gateway-reconnect":
-        custom.utils.get_release_namespace.return_value = "azure-arc"
+        custom.utils.get_helm_release.return_value = {
+            "namespace": "azure-arc",
+            "status": "deployed",
+        }
         custom.connected_cluster_exists.return_value = True
         result = custom.create_connectedk8s(
             env.cmd,
@@ -2663,7 +3039,10 @@ def test_arc_ownership_failure_stops_before_helm_changes(
     custom.get_all_helm_values.return_value = values
     with pytest.raises(AzCLIError, match=r"\[AZK8S0(107|509)\]"):
         if command == "gateway-reconnect":
-            custom.utils.get_release_namespace.return_value = "azure-arc"
+            custom.utils.get_helm_release.return_value = {
+                "namespace": "azure-arc",
+                "status": "deployed",
+            }
             custom.connected_cluster_exists.return_value = True
             custom.create_connectedk8s(
                 env.cmd,
@@ -2730,7 +3109,10 @@ def test_arm_update_keeps_original_order_when_kubernetes_is_unreachable(
 
 def test_non_gateway_reconnect_still_rejects_adding_arc(proxy_command_environment):
     env = proxy_command_environment
-    custom.utils.get_release_namespace.return_value = "azure-arc"
+    custom.utils.get_helm_release.return_value = {
+        "namespace": "azure-arc",
+        "status": "deployed",
+    }
     custom.connected_cluster_exists.return_value = True
     with pytest.raises(ArgumentUsageError, match="reconnect"):
         custom.create_connectedk8s(
