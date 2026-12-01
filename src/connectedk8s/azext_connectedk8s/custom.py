@@ -161,6 +161,20 @@ def _generate_key_pair(cmd: CLICommand) -> Any:
         ) from ex
 
 
+def _load_onboarding_key_pair(private_key_pem: str, cmd: CLICommand) -> RsaKey:
+    try:
+        key_pair = RSA.import_key(private_key_pem)
+        if not key_pair.has_private():
+            raise ValueError("An RSA private key is required")
+        return key_pair
+    except (ValueError, IndexError, TypeError):
+        raise utils.report_connectedk8s_error(
+            cmd,
+            errors.ONBOARDING_IDENTITY_INVALID,
+            details="The onboarding secret must contain a valid RSA private key. The existing secret has not been changed.",
+        ) from None
+
+
 def _agent_state_timeout_error(cmd: CLICommand, operation: str) -> AzCLIError:
     return utils.report_connectedk8s_error(
         cmd,
@@ -784,11 +798,61 @@ def create_connectedk8s(
     print(
         f"Step: {utils.get_utctimestring()}: Check if an earlier azure-arc release exists"
     )
-    release_namespace = utils.get_release_namespace(
+    release = utils.get_helm_release(
         kube_config, kube_context, helm_client_location, cmd=cmd
     )
+    release_namespace = release["namespace"] if release else None
+    resource_id = (
+        f"/subscriptions/{subscription_id}/resourceGroups/{resource_group_name}/"
+        f"providers/Microsoft.Kubernetes/connectedClusters/{cluster_name}"
+    )
+    stored_key_pair = None
+    resume_onboarding = False
+    existing_cluster = None
+    if not release or (
+        release_namespace == consts.Release_Install_Namespace
+        and release["status"] == "failed"
+    ):
+        stored_private_key = utils.get_onboarding_private_key(
+            cmd=cmd, resource_id=resource_id
+        )
+        if stored_private_key is not None:
+            stored_key_pair = _load_onboarding_key_pair(stored_private_key, cmd)
+            resume_onboarding = True
 
-    if release_namespace:
+        if connected_cluster_exists(client, resource_group_name, cluster_name):
+            existing_cluster = get_cc_resource(
+                cmd, client, resource_group_name, cluster_name, operation="update"
+            )
+            if (
+                stored_key_pair is None
+                or get_public_key(stored_key_pair)
+                != existing_cluster.agent_public_key_certificate
+            ):
+                err_msg = (
+                    f"The connected cluster resource {cluster_name} already exists in "
+                    f"resource group {resource_group_name}, but its public key does not match "
+                    "an onboarding private key on this Kubernetes cluster. "
+                    "Retry using the original cluster or specify a different resource name."
+                )
+                raise utils.report_connectedk8s_error(
+                    cmd,
+                    errors.RESOURCE_ALREADY_EXISTS,
+                    user_fault=True,
+                    details=err_msg,
+                )
+            validate_existing_provisioned_cluster_for_reput(
+                existing_cluster,
+                kubernetes_distro,
+                kubernetes_infra,
+                enable_private_link,
+                private_link_scope_resource_id,
+                distribution_version,
+                azure_hybrid_benefit,
+                location,
+            )
+
+    if release_namespace and not resume_onboarding:
         print(
             f"Step: {utils.get_utctimestring()}: Found an earlier instance of azure-arc release"
         )
@@ -1074,26 +1138,7 @@ def create_connectedk8s(
             is_arm64_cluster,
         )
 
-    else:
-        if connected_cluster_exists(client, resource_group_name, cluster_name):
-            err_msg = (
-                f"The connected cluster resource {cluster_name} already exists "
-                + " in the "
-                f"resource group {resource_group_name} "
-                + "and corresponds to a different Kubernetes cluster."
-            )
-            reco_msg = (
-                "To onboard this Kubernetes cluster to Azure, specify different "
-                "resource name or resource group name."
-            )
-            raise utils.report_connectedk8s_error(
-                cmd,
-                errors.RESOURCE_ALREADY_EXISTS,
-                exception=Exception(err_msg),
-                user_fault=True,
-                details=f"{err_msg} {reco_msg}",
-            )
-
+    elif not resume_onboarding:
         # cleanup of stuck CRD if release namespace is not present/deleted
         crd_cleanup_force_delete(
             cmd, kubectl_client_location, kube_config, kube_context
@@ -1128,18 +1173,13 @@ def create_connectedk8s(
                 "Failed to create the resource group",
             )
 
-    print(f"Step: {utils.get_utctimestring()}: Generating Public-Private Key pair")
+    print(
+        f"Step: {utils.get_utctimestring()}: Preparing onboarding Public-Private Key pair"
+    )
 
-    key_pair = _generate_key_pair(cmd)
-    try:
-        public_key = get_public_key(key_pair)
-    except Exception as e:
-        telemetry.set_exception(
-            exception=e,
-            fault_type=consts.PublicKey_Export_Fault_Type,
-            summary="Failed to export public key",
-        )
-        raise CLIInternalError(f"Failed to export public key: {e}") from e
+    key_pair = (
+        stored_key_pair if stored_key_pair is not None else _generate_key_pair(cmd)
+    )
     try:
         private_key_pem = get_private_key(key_pair)
     except Exception as e:
@@ -1161,6 +1201,41 @@ def create_connectedk8s(
             )
         oidc_profile = set_oidc_issuer_profile(enable_oidc_issuer, self_hosted_issuer)
 
+    try:
+        private_key_pem = utils.inject_onboarding_private_key_secret(
+            private_key_pem, cmd=cmd, resource_id=resource_id
+        )
+    except AzCLIError:
+        raise
+    except Exception as e:
+        raise utils.report_connectedk8s_error(
+            cmd,
+            errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
+            exception=e,
+            details="Failed to persist the onboarding private key on the Kubernetes cluster.",
+        ) from e
+    key_pair = _load_onboarding_key_pair(private_key_pem, cmd)
+    try:
+        public_key = get_public_key(key_pair)
+    except Exception as e:
+        telemetry.set_exception(
+            exception=e,
+            fault_type=consts.PublicKey_Export_Fault_Type,
+            summary="Failed to export public key",
+        )
+        raise CLIInternalError(f"Failed to export public key: {e}") from e
+
+    if (
+        existing_cluster is not None
+        and public_key != existing_cluster.agent_public_key_certificate
+    ):
+        raise utils.report_connectedk8s_error(
+            cmd,
+            errors.RESOURCE_ALREADY_EXISTS,
+            user_fault=True,
+            details="The persisted onboarding identity does not match the existing Azure resource. No ARM PUT was attempted.",
+        )
+
     print(f"Step: {utils.get_utctimestring()}: Generating ARM Request Payload")
     # Generate request payload
     cc = generate_request_payload(
@@ -1179,9 +1254,21 @@ def create_connectedk8s(
         arc_agentry_configurations,
         arc_agent_profile,
     )
+    onboarding_operation: Literal["create", "update"] = "create"
+    if existing_cluster is not None:
+        cc = generate_reput_request_payload(
+            existing_cluster,
+            oidc_profile,
+            security_profile,
+            None,
+            arc_agentry_configurations,
+            arc_agent_profile,
+        )
+        if tags is not None:
+            cc.tags = tags
+        onboarding_operation = "update"
 
-    # Sync the ConfigMap before the cluster resource exists, so a failure leaves nothing
-    # behind in Azure. Only touch it when Container Insights was named on this run.
+    # Sync before ARM PUT. Only touch Container Insights when named on this run.
     if ci_requested:
         containerinsightsutils.sync_container_insights_proxy_bypass_configmap(
             kube_client.CoreV1Api(), True, cmd=cmd
@@ -1197,7 +1284,7 @@ def create_connectedk8s(
             cluster_name,
             cc,
             no_wait,
-            operation="create",
+            operation=onboarding_operation,
         )
 
         # Checking if custom locations rp is registered and fetching oid if it is registered
@@ -1352,12 +1439,8 @@ def create_connectedk8s(
             f"Step: {utils.get_utctimestring()}: Starting to install Azure arc agents on the Kubernetes cluster."
         )
 
-        # Decide which onboarding flow to use. Stable agents below 1.35.3 still need
-        # the legacy flow (private key in helm values), because their helm chart
-        # always renders the privatekey secret from helm values and would zero it
-        # out on install otherwise. Newer agents (and any non-stable build) get the
-        # secure flow: we pre-create the namespace + secret directly via the
-        # Kubernetes API so the private key never appears in helm values.
+        # Older charts still require the persisted key in Helm values to avoid
+        # replacing the pre-created Secret with an empty private key.
         use_secret_injection_flow = utils.should_use_secret_injection_flow(
             release_train, azure_arc_agent_version
         )
@@ -1371,25 +1454,6 @@ def create_connectedk8s(
                 )
             },
         )
-
-        if use_secret_injection_flow:
-            # Inject the private key BEFORE running helm so that the cluster always
-            # has the onboarding secret available - even if the subsequent helm
-            # install/CLI is interrupted - preventing a stuck-disconnected state.
-            try:
-                utils.inject_onboarding_private_key_secret(private_key_pem, cmd=cmd)
-            except AzCLIError:
-                raise
-            except Exception as e:
-                raise utils.report_connectedk8s_error(
-                    cmd,
-                    errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED,
-                    exception=e,
-                    details=(
-                        "Failed to pre-create the onboarding private key secret on "
-                        f"the Kubernetes cluster: {e}"
-                    ),
-                ) from e
 
         # Install azure-arc agents
         utils.helm_install_release(
@@ -1444,7 +1508,7 @@ def create_connectedk8s(
             resource_group_name,
             cluster_name,
             cmd=cmd,
-            operation="create",
+            operation=onboarding_operation,
         )
         if terminal:
             print(
@@ -1452,7 +1516,7 @@ def create_connectedk8s(
             )
             return connected_cluster
 
-        raise _agent_state_timeout_error(cmd, "create")
+        raise _agent_state_timeout_error(cmd, onboarding_operation)
     if cl_oid and enable_custom_locations and cl_oid == custom_locations_oid:
         logger.warning(consts.Manual_Custom_Location_Oid_Warning)
     return put_cc_response
