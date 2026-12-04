@@ -6,44 +6,72 @@ tool, Azure, Kubernetes, and network context used by the failing command.
 For issues involving infrastructure outside the connectedk8s CLI, contact the
 appropriate administrator or provider.
 
-## Supported environment
+## Azure CLI setup
 
-Review the current
-[Azure Arc-enabled Kubernetes system requirements](https://learn.microsoft.com/azure/azure-arc/kubernetes/system-requirements)
-and use supported Azure CLI, connectedk8s extension, Kubernetes, and Helm
-versions for the operation.
+Before troubleshooting:
 
-Run these commands from the same computer and shell as the failing command:
+- Install the latest supported version of
+  [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli).
+- Install the latest supported version of the connectedk8s extension as
+  described in the
+  [Azure Arc-enabled Kubernetes quickstart](https://learn.microsoft.com/azure/azure-arc/kubernetes/quickstart-connect-cluster#prerequisites).
+- [Sign in to Azure CLI](https://learn.microsoft.com/cli/azure/authenticate-azure-cli-interactively)
+  and select the intended subscription.
+
+Verify the connectedk8s extension and Azure account:
 
 ```azurecli
-az version
-az extension show --name connectedk8s --query version --output tsv
+az extension show --name connectedk8s --query name --output tsv
 az account show --query "{subscription:id,tenant:tenantId}" --output yaml
-kubectl version --client
 ```
 
-Confirm that Azure CLI is using the intended tenant and subscription. Update
-Azure CLI and the extension before troubleshooting an issue that might be
-resolved in a newer supported release.
+The extension command must return `connectedk8s`. Confirm that Azure CLI is
+using the intended tenant and subscription before continuing.
 
 ## Kubernetes access
 
-Use the exact kubeconfig path and context supplied to Azure CLI.
-
-If `--kube-config` wasn't supplied, Azure CLI uses `KUBECONFIG` when it is
-set. Otherwise, the default is `$HOME/.kube/config` on Linux or macOS and
-`%USERPROFILE%\.kube\config` on Windows. Then run:
+Most users rely on the default kubectl configuration. If `--kube-config` and
+`--kube-context` weren't supplied to Azure CLI, run:
 
 ```console
-kubectl --kubeconfig "<path>" config get-contexts "<context>"
-kubectl --kubeconfig "<path>" --context "<context>" get --raw=/version
-kubectl --kubeconfig "<path>" --context "<context>" auth can-i get namespaces
+kubectl config current-context
+kubectl get --raw=/version
+kubectl get --raw="/readyz?verbose"
+kubectl auth can-i "*" "*" --all-namespaces
+kubectl get nodes
 ```
 
-The context must exist, `/version` must return Kubernetes version data, and the
-authorization check must return `yes`. If these checks fail, contact the
-cluster administrator or Kubernetes provider for kubeconfig issuance,
-API-server availability, or Kubernetes RBAC.
+If the Azure CLI command uses a custom kubeconfig or context, add the same
+values to each check:
+
+```console
+kubectl --kubeconfig "<path>" --context "<context>" config get-contexts "<context>"
+kubectl --kubeconfig "<path>" --context "<context>" get --raw=/version
+kubectl --kubeconfig "<path>" --context "<context>" get --raw="/readyz?verbose"
+kubectl --kubeconfig "<path>" --context "<context>" auth can-i "*" "*" --all-namespaces
+kubectl --kubeconfig "<path>" --context "<context>" get nodes
+```
+
+Expected results:
+
+- The current or named context identifies the cluster you intend to onboard.
+- `/version` returns Kubernetes version data, confirming API-server access.
+- `/readyz?verbose` reports that the API server is ready.
+- The authorization check returns `yes`, confirming the required onboarding
+  permissions.
+- The node list shows the intended cluster nodes with a `Ready` status.
+
+If a check fails:
+
+- For a missing or unintended context, obtain the correct kubeconfig from the
+  cluster administrator.
+- For a timeout or TLS error, check the network path, proxy, and certificate
+  trust to the API server.
+- For an authentication error, refresh the credentials.
+- If a readiness, authorization, or node check returns `Forbidden`, use an
+  approved identity that meets the
+  [Azure Arc-enabled Kubernetes cluster registration permissions](https://learn.microsoft.com/azure/architecture/hybrid/arc-hybrid-kubernetes#cluster-registration),
+  or contact the cluster administrator.
 
 ## Minimum onboarding permissions
 
@@ -57,12 +85,6 @@ Azure and Kubernetes permissions are separate:
   [`cluster-admin`](https://learn.microsoft.com/azure/architecture/hybrid/arc-hybrid-kubernetes#cluster-registration),
   or an organization-defined equivalent that can create the resources in the
   Arc agent chart. Don't retain `cluster-admin` access after troubleshooting.
-
-Permissions vary by operation. Check the documentation before assigning roles
-for [`az connectedk8s update`](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-update),
-[`az connectedk8s delete`](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-delete),
-[Cluster Connect](https://learn.microsoft.com/azure/azure-arc/kubernetes/cluster-connect),
-or [Custom Locations](https://learn.microsoft.com/azure/azure-arc/kubernetes/custom-locations).
 
 ## Network and existing-cluster readiness
 
@@ -84,10 +106,19 @@ for the supported diagnostic collection workflow.
 
 ## Protect diagnostic data
 
-Don't display or share kubeconfig contents, tokens, certificates, private keys,
-proxy credentials, customer endpoints, returned Cluster Connect credentials,
-or unsanitized diagnostic files. Share subscription, resource group, and
-cluster identifiers only through an approved secure support channel.
+Before you share command output or diagnostic files, review them and remove
+any kubeconfig contents, tokens, certificates, private keys, or proxy
+credentials. Share diagnostic files only through an Azure support request.
+
+## Additional resources
+
+Permissions vary by operation. Review the applicable documentation before
+assigning roles:
+
+- [`az connectedk8s update`](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-update)
+- [`az connectedk8s delete`](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-delete)
+- [Cluster Connect](https://learn.microsoft.com/azure/azure-arc/kubernetes/cluster-connect)
+- [Custom Locations](https://learn.microsoft.com/azure/azure-arc/kubernetes/custom-locations)
 
 After these checks pass, use the complete `AZK8Snnnn` value in the
 [connectedk8s error-code reference](error-codes.md).
