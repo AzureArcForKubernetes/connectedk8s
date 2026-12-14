@@ -53,8 +53,8 @@ az extension show --name connectedk8s --query "{name:name,version:version}" --ou
 
 ## Kubernetes access
 
-kubectl is a separate tool from Azure CLI and reads its own kubeconfig. By
-default, kubectl uses the current context in the default kubeconfig. If the
+Run kubectl separately from Azure CLI to verify Kubernetes access. By default,
+kubectl uses the current context in the default kubeconfig. If the
 **connectedk8s** command uses the same default kubeconfig and context, run:
 
 ```console
