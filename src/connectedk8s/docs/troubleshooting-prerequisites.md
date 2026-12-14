@@ -62,6 +62,8 @@ kubectl config current-context
 kubectl get --raw=/version
 kubectl get --raw="/readyz?verbose"
 kubectl auth can-i "*" "*" --all-namespaces
+kubectl auth can-i create customresourcedefinitions.apiextensions.k8s.io
+kubectl auth can-i create clusterrolebindings.rbac.authorization.k8s.io
 kubectl get nodes
 ```
 
@@ -74,6 +76,8 @@ kubectl --kubeconfig "<path>" --context "<context>" config get-contexts "<contex
 kubectl --kubeconfig "<path>" --context "<context>" get --raw=/version
 kubectl --kubeconfig "<path>" --context "<context>" get --raw="/readyz?verbose"
 kubectl --kubeconfig "<path>" --context "<context>" auth can-i "*" "*" --all-namespaces
+kubectl --kubeconfig "<path>" --context "<context>" auth can-i create customresourcedefinitions.apiextensions.k8s.io
+kubectl --kubeconfig "<path>" --context "<context>" auth can-i create clusterrolebindings.rbac.authorization.k8s.io
 kubectl --kubeconfig "<path>" --context "<context>" get nodes
 ```
 
@@ -82,8 +86,11 @@ Expected results:
 - The current or named context identifies the cluster you intend to onboard.
 - `/version` returns Kubernetes version data, confirming API-server access.
 - `/readyz?verbose` reports that the API server is ready.
-- The authorization check returns `yes`, confirming the required onboarding
-  permissions.
+- Each authorization check returns `yes`. These checks verify broad resource
+  access and the cluster-scoped permissions to create custom resource
+  definitions and ClusterRoleBindings. They don't validate every operation in
+  the Arc agent chart, so use the `cluster-admin` role or an approved equivalent
+  as described in [Minimum onboarding permissions](#minimum-onboarding-permissions).
 - The node list shows the intended cluster nodes with a `Ready` status.
 
 If a check fails:
