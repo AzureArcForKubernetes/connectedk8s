@@ -53,8 +53,9 @@ az extension show --name connectedk8s --query "{name:name,version:version}" --ou
 
 ## Kubernetes access
 
-Most users rely on the default kubectl configuration. If you don't supply
-`--kube-config` and `--kube-context` to a **connectedk8s** command, run:
+kubectl is a separate tool from Azure CLI and reads its own kubeconfig. By
+default, kubectl uses the current context in the default kubeconfig. If the
+**connectedk8s** command uses the same default kubeconfig and context, run:
 
 ```console
 kubectl config current-context
@@ -64,8 +65,9 @@ kubectl auth can-i "*" "*" --all-namespaces
 kubectl get nodes
 ```
 
-If you supply a custom kubeconfig or context to a **connectedk8s** command,
-pass the same values directly to each kubectl check:
+If you run a **connectedk8s** command with `--kube-config` or `--kube-context`,
+use the corresponding `--kubeconfig` and `--context` values in each kubectl
+check:
 
 ```console
 kubectl --kubeconfig "<path>" --context "<context>" config get-contexts "<context>"
