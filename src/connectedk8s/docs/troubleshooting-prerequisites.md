@@ -1,17 +1,15 @@
 # Pre-onboarding checks and troubleshooting for Azure Arc-enabled Kubernetes
 
 Use this checklist to verify your environment before connecting a Kubernetes
-cluster to Azure Arc or to identify potential causes of problems with an
-existing connection. These checks cover your local tools, Azure account and
-permissions, Kubernetes access and health, and network configuration. They
-aren't a comprehensive validation or a replacement for the dedicated
-troubleshooting guides. For issues involving customer-managed infrastructure,
-including Kubernetes clusters and networking, contact your administrator or
-Kubernetes provider.
+cluster to Azure Arc or when troubleshooting an onboarding attempt. These
+checks cover your local tools, Azure account and permissions, Kubernetes access
+and health, and network configuration. They aren't a comprehensive validation.
+For issues involving customer-managed infrastructure, including Kubernetes
+clusters and networking, contact your administrator or Kubernetes provider.
 
 ## Azure CLI setup
 
-Before onboarding or troubleshooting:
+Before onboarding or troubleshooting an onboarding attempt:
 
 - Install the latest supported version of
   [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli).
@@ -135,52 +133,15 @@ Apply the
 Work with the cluster or network administrator for DNS, firewall, outbound
 proxy, private routing, and provider-specific connectivity changes.
 
-## Inspect an existing Arc connection
-
-Skip this section if the cluster hasn't been onboarded.
-
-Verify that you can read the intended Azure resource:
-
-```azurecli
-az connectedk8s show --resource-group "<resource-group>" --name "<cluster-name>" --query "{id:id,provisioningState:provisioningState,connectivityStatus:connectivityStatus}" --output yaml
-```
-
-Inspect the Arc agent pods:
-
-```console
-kubectl --request-timeout=30s get pods --namespace azure-arc
-```
-
-Record unexpected provisioning or connectivity states, unready containers,
-restarts, and image-pull failures. A pod's `Running` status alone doesn't
-establish that its containers are ready. Check the readiness information for
-each container.
-
-To run diagnostic checks and collect troubleshooting logs, follow
-[Diagnose connection issues](https://learn.microsoft.com/azure/azure-arc/kubernetes/diagnose-connection-issues):
-
-```azurecli
-az connectedk8s troubleshoot --resource-group "<resource-group>" --name "<cluster-name>"
-```
-
-Use [Azure Arc platform troubleshooting](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting) for Arc agent and
-service issues.
-
 ## Protect diagnostic data
 
 Before you share command output or diagnostic files, review them and remove
 any kubeconfig contents, tokens, certificates, private keys, or proxy
 credentials. Share diagnostic files only through an Azure support request.
 
-## Additional resources
-
-Permissions vary by operation. Review the applicable documentation before
-assigning roles:
-
-- [`az connectedk8s update`](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-update)
-- [`az connectedk8s delete`](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-delete)
-- [Cluster Connect](https://learn.microsoft.com/azure/azure-arc/kubernetes/cluster-connect)
-- [Custom Locations](https://learn.microsoft.com/azure/azure-arc/kubernetes/custom-locations)
-
 After these checks pass, continue with the
-[Azure Arc-enabled Kubernetes platform troubleshooting guidance](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting).
+[Azure Arc-enabled Kubernetes connection quickstart](https://learn.microsoft.com/azure/azure-arc/kubernetes/quickstart-connect-cluster).
+If onboarding fails, follow
+[Diagnose connection issues](https://learn.microsoft.com/azure/azure-arc/kubernetes/diagnose-connection-issues).
+For problems after onboarding, use the
+[Azure Arc platform troubleshooting guidance](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting).
