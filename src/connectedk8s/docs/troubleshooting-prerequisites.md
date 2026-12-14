@@ -1,37 +1,60 @@
-# Prerequisites for troubleshooting Azure Arc-enabled Kubernetes errors
+# Pre-onboarding checks and troubleshooting for Azure Arc-enabled Kubernetes
 
-Complete these checks before using the
-[connectedk8s error-code reference](error-codes.md). They establish the local
-tool, Azure, Kubernetes, and network context used by the failing command.
-For issues involving infrastructure outside the connectedk8s CLI, contact the
-appropriate administrator or provider.
+Use this checklist to verify your environment before connecting a Kubernetes
+cluster to Azure Arc or to identify potential causes of problems with an
+existing connection. These checks cover your local tools, Azure account and
+permissions, Kubernetes access and health, and network configuration. They
+aren't a comprehensive validation or a replacement for the dedicated
+troubleshooting guides. For issues involving customer-managed infrastructure,
+including Kubernetes clusters and networking, contact your administrator or
+Kubernetes provider.
 
 ## Azure CLI setup
 
-Before troubleshooting:
+Before onboarding or troubleshooting:
 
 - Install the latest supported version of
   [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli).
-- Install the latest supported version of the connectedk8s extension as
+- Install the latest supported version of the **connectedk8s** extension as
   described in the
   [Azure Arc-enabled Kubernetes quickstart](https://learn.microsoft.com/azure/azure-arc/kubernetes/quickstart-connect-cluster#prerequisites).
-- [Sign in to Azure CLI](https://learn.microsoft.com/cli/azure/authenticate-azure-cli-interactively)
-  and select the intended subscription.
+- [Sign in to Azure CLI](https://learn.microsoft.com/cli/azure/authenticate-azure-cli-interactively) and
+  select the subscription you want to use.
 
-Verify the connectedk8s extension and Azure account:
+Check your Azure CLI version, sign in, and verify your Azure account:
 
 ```azurecli
-az extension show --name connectedk8s --query name --output tsv
+az version
+az login
 az account show --query "{subscription:id,tenant:tenantId}" --output yaml
 ```
 
-The extension command must return `connectedk8s`. Confirm that Azure CLI is
-using the intended tenant and subscription before continuing.
+Confirm that Azure CLI is using the tenant and subscription you want to use
+before continuing. To upgrade Azure CLI, follow the
+[Azure CLI upgrade instructions](https://learn.microsoft.com/cli/azure/update-azure-cli).
+
+If the **connectedk8s** extension isn't installed, run:
+
+```azurecli
+az extension add --name connectedk8s
+```
+
+If the extension is already installed, update it:
+
+```azurecli
+az extension update --name connectedk8s
+```
+
+Verify the extension:
+
+```azurecli
+az extension show --name connectedk8s --query "{name:name,version:version}" --output yaml
+```
 
 ## Kubernetes access
 
-Most users rely on the default kubectl configuration. If `--kube-config` and
-`--kube-context` weren't supplied to Azure CLI, run:
+Most users rely on the default kubectl configuration. If you don't supply
+`--kube-config` and `--kube-context` to a **connectedk8s** command, run:
 
 ```console
 kubectl config current-context
@@ -41,8 +64,8 @@ kubectl auth can-i "*" "*" --all-namespaces
 kubectl get nodes
 ```
 
-If the Azure CLI command uses a custom kubeconfig or context, add the same
-values to each check:
+If you supply a custom kubeconfig or context to a **connectedk8s** command,
+pass the same values directly to each kubectl check:
 
 ```console
 kubectl --kubeconfig "<path>" --context "<context>" config get-contexts "<context>"
@@ -63,7 +86,7 @@ Expected results:
 
 If a check fails:
 
-- For a missing or unintended context, obtain the correct kubeconfig from the
+- For a missing or unintended context, get the correct kubeconfig from the
   cluster administrator.
 - For a timeout or TLS error, check the network path, proxy, and certificate
   trust to the API server.
@@ -77,32 +100,66 @@ If a check fails:
 
 Azure and Kubernetes permissions are separate:
 
-- **Azure:** assign the connecting identity the
+- **Azure:** Assign the connecting identity the
   [Kubernetes Cluster - Azure Arc Onboarding](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/containers#kubernetes-cluster---azure-arc-onboarding)
   role at the intended resource-group scope. The identity also needs read
   access to the existing resource group.
-- **Kubernetes:** use an approved onboarding identity with
+- **Kubernetes:** Use an approved onboarding identity with
   [`cluster-admin`](https://learn.microsoft.com/azure/architecture/hybrid/arc-hybrid-kubernetes#cluster-registration),
   or an organization-defined equivalent that can create the resources in the
-  Arc agent chart. Don't retain `cluster-admin` access after troubleshooting.
+  Arc agent chart. Don't retain `cluster-admin` access after onboarding or
+  troubleshooting.
 
-## Network and existing-cluster readiness
+## Verify resource-provider registration
+
+Verify that the required resource providers are registered in the subscription
+you want to use:
+
+```azurecli
+az provider show --namespace Microsoft.Kubernetes --query registrationState --output tsv
+az provider show --namespace Microsoft.KubernetesConfiguration --query registrationState --output tsv
+```
+
+Both commands must return `Registered`. If a provider isn't registered, follow
+the [provider registration steps](https://learn.microsoft.com/azure/azure-arc/kubernetes/quickstart-connect-cluster#register-providers-for-azure-arc-enabled-kubernetes).
+
+## Check network configuration
 
 Apply the
 [Azure Arc-enabled Kubernetes network requirements](https://learn.microsoft.com/azure/azure-arc/kubernetes/network-requirements).
 Work with the cluster or network administrator for DNS, firewall, outbound
 proxy, private routing, and provider-specific connectivity changes.
 
-For an existing connected cluster, run the supported diagnostic command:
+## Inspect an existing Arc connection
+
+Skip this section if the cluster hasn't been onboarded.
+
+Verify that you can read the intended Azure resource:
 
 ```azurecli
-az connectedk8s troubleshoot --resource-group "<resource-group>" --name "<cluster-name>" --kube-config "<path>" --kube-context "<context>"
+az connectedk8s show --resource-group "<resource-group>" --name "<cluster-name>" --query "{id:id,provisioningState:provisioningState,connectivityStatus:connectivityStatus}" --output yaml
 ```
 
-Use [Azure Arc platform troubleshooting](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting)
-for Arc agent and service issues. Use
-[Diagnose connection issues](https://learn.microsoft.com/azure/azure-arc/kubernetes/diagnose-connection-issues)
-for the supported diagnostic collection workflow.
+Inspect the Arc agent pods:
+
+```console
+kubectl --request-timeout=30s get pods --namespace azure-arc
+```
+
+Record unexpected provisioning or connectivity states, unready containers,
+restarts, and image-pull failures. A pod's `Running` status alone doesn't
+establish that its containers are ready. Check the readiness information for
+each container.
+
+To run diagnostic checks and collect troubleshooting logs, follow
+[Diagnose connection issues](https://learn.microsoft.com/azure/azure-arc/kubernetes/diagnose-connection-issues):
+
+```azurecli
+az connectedk8s troubleshoot --resource-group "<resource-group>" --name "<cluster-name>"
+```
+
+Use [Azure Arc platform troubleshooting](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting) for Arc agent and
+service issues.
 
 ## Protect diagnostic data
 
@@ -120,5 +177,5 @@ assigning roles:
 - [Cluster Connect](https://learn.microsoft.com/azure/azure-arc/kubernetes/cluster-connect)
 - [Custom Locations](https://learn.microsoft.com/azure/azure-arc/kubernetes/custom-locations)
 
-After these checks pass, use the complete `AZK8Snnnn` value in the
-[connectedk8s error-code reference](error-codes.md).
+After these checks pass, continue with the
+[Azure Arc-enabled Kubernetes platform troubleshooting guidance](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting).
