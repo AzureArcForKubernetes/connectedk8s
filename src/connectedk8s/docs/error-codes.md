@@ -40,13 +40,13 @@ Include both codes when troubleshooting or contacting support.
 | `AZK8S0002` `UnsupportedOperatingSystem` | Azure CLI is running on an unsupported platform or the platform couldn't be identified. | Use a supported Azure CLI platform listed in [Install Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli). |
 | `AZK8S0003` `UnsupportedProvisionedClusterOperation` | The requested operation isn't supported for an AKS Arc provisioned cluster. An `az connectedk8s` management command was used for an AKS Arc provisioned cluster. | Use the `az aksarc` command named in the error. For more information, see the [`az aksarc` command reference](https://learn.microsoft.com/cli/azure/aksarc?view=azure-cli-latest). |
 | `AZK8S0100` `InvalidArgumentValue` | A command argument is invalid. The named value is malformed, outside its supported range, or incompatible with the operation. | Correct the named value using `az connectedk8s <command> --help`. |
-| `AZK8S0101` `UpdateNoParameters` | No changes were specified for `az connectedk8s update`. | Supply at least one supported update option. |
+| `AZK8S0101` `UpdateNoParameters` | No update parameters were specified for `az connectedk8s update`. | Run `az connectedk8s update --help` to review the supported options, then run the command again with at least one update parameter. |
 | `AZK8S0102` `UpdateProxyParameterConflict` | `az connectedk8s update` included both proxy settings and `--disable-proxy`. The command requests proxy configuration and proxy removal at the same time. | Choose either proxy configuration or proxy removal. |
 | `AZK8S0103` `ProxyCertificatePathNotFound` | The certificate path specified by `--proxy-cert` or `--custom-ca-cert` wasn't found. | Verify that the certificate file is available and accessible on the machine running Azure CLI, then run the command again with the correct path. |
 | `AZK8S0104` `InvalidLocation` | The requested Azure location isn't supported. The location name is invalid or isn't available for connected clusters. | Use a supported Azure location. |
 | `AZK8S0105` `PrivateLinkScopeLocationMismatch` | The Private Link Scope and connected cluster resource must be in the same Azure location. | Specify a matching location using `--location`, or select a Private Link Scope in the intended location, then run the command again. For more information, see [Azure Arc Private Link](https://learn.microsoft.com/azure/azure-arc/kubernetes/private-link). |
 | `AZK8S0106` `InvalidGatewayArmId` | The gateway resource ID is invalid or identifies the wrong resource type. The ID is malformed, the resource doesn't exist, or it isn't a `Microsoft.HybridCompute/gateways` resource. | Supply an existing `Microsoft.HybridCompute/gateways` resource ID. |
-| `AZK8S0107` `ProxyBypassStateInvalid` | The saved proxy-bypass state doesn't match the Helm configuration. The saved proxy-bypass information is inconsistent or unreadable. | Contact Azure support and provide sanitized Helm values. |
+| `AZK8S0107` `ProxyBypassStateInvalid` | The proxy skip range was changed outside Azure CLI, so the saved proxy-bypass state no longer matches the Helm configuration. | Revert the external modification, then run the command again. For more information, see [Manage and maintain Azure Arc-enabled Kubernetes agent proxy settings](https://learn.microsoft.com/azure/azure-arc/kubernetes/manage-agent-proxy-settings). |
 
 ### Kubernetes access
 
@@ -100,7 +100,7 @@ Use the guidance that matches the error:
 | --- | --- | --- |
 | `AZK8S0309` `CertificatePulldownFailed` | Azure Arc agent setup timed out, possibly because identity or certificate setup didn't complete. | Follow [Azure Arc platform troubleshooting](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting#helm-timeout-error) to check agent health and required connectivity. |
 | `AZK8S0400` `ConnectedClusterCreateFailed` | Unable to complete creation of the connected cluster Azure resource or retrieve its subsequent status. | Review the detailed Azure error. Verify the selected subscription, required permissions, and connectivity from the machine running Azure CLI. Resolve any reported policy or request issue. Check whether the resource already exists before running the command again. Contact Azure support if the issue persists. |
-| `AZK8S0401` `ConnectedClusterUpdateFailed` | `az connectedk8s update` couldn't read or update the resource. Authorization, policy, resource state, conflict, throttling, or service health blocked the request. | Resolve the detailed ARM status. |
+| `AZK8S0401` `ConnectedClusterUpdateFailed` | `az connectedk8s update`, or `az connectedk8s connect` while reconnecting an existing Arc-enabled cluster, couldn't read or update the connected-cluster Azure resource. Authorization, policy, resource state, conflict, throttling, or service health blocked the request. | Resolve the detailed ARM status. |
 | `AZK8S0402` `ConnectedClusterDeleteFailed` | `az connectedk8s delete` couldn't read or delete the resource. Authorization, policy, resource state, conflict, throttling, or service health blocked the request. | Resolve the detailed ARM status. |
 | `AZK8S0403` `ClusterAlreadyOnboarded` | The Kubernetes cluster is already connected to Azure Arc under a different resource group or connected-cluster name. | Use the existing Azure resource shown in the error details. If you intended to connect a different Kubernetes cluster, select the kubeconfig and context for that cluster, then run the command again. |
 | `AZK8S0404` `ConnectedClusterResourceAlreadyExists` | An Azure Arc-enabled Kubernetes resource with the specified name already exists in the resource group. | Use a different resource name or resource group, then run the command again. |
@@ -153,6 +153,30 @@ result with the summary code. Use the guidance that matches the error:
 | `AZK8S0605` `PrediagnosticsJobNotComplete` | The diagnostic Job didn't complete in time. Its pod remained pending, failed repeatedly, or didn't finish within the expected time. | Resolve the Job and pod events. |
 | `AZK8S0606` `PrediagnosticsLogSaveFailed` | A local copy of diagnostic logs couldn't be saved. Local storage or file permissions blocked the save. | Correct local storage or file permissions and retain the displayed diagnostic result. |
 | `AZK8S0607` `PrediagnosticsHelmInstallFailed` | The temporary diagnostic Helm release couldn't be installed. Helm, cluster access, admission, scheduling, image pull, or timeout blocked installation. | Resolve the detailed Helm and Kubernetes error. |
+
+### Local Cluster Connect client proxy
+
+The following codes apply to the local Cluster Connect client proxy started by
+`az connectedk8s proxy`, not the outbound HTTP or HTTPS proxy configured for
+Arc onboarding. Use the guidance that matches the error:
+
+- **Setup, authentication, or Azure roles:** Review
+  [Cluster Connect setup and authentication](https://learn.microsoft.com/azure/azure-arc/kubernetes/cluster-connect).
+- **Disconnected agents or connection failures:** Use
+  [Cluster Connect troubleshooting](https://learn.microsoft.com/azure/azure-arc/kubernetes/troubleshooting#cluster-connect-problems).
+- **Ports or command options:** Review the
+  [`az connectedk8s proxy` reference](https://learn.microsoft.com/cli/azure/connectedk8s#az-connectedk8s-proxy).
+- **MCR or outbound access:** Review the
+  [Azure Arc network requirements](https://learn.microsoft.com/azure/azure-arc/kubernetes/network-requirements).
+
+| Error Code | Probable cause | Suggested remediation |
+| --- | --- | --- |
+| `AZK8S0800` `ClientProxyDownloadFailed` | MCR access, local storage, archive extraction, architecture selection, file permissions, or endpoint security blocked preparation of the local client proxy. | Verify MCR access, local storage, file permissions, architecture, and endpoint-security policy. |
+| `AZK8S0801` `ClientProxyPortInUse` | Another process or proxy session is using a local port required by `az connectedk8s proxy`. | Stop any existing `az connectedk8s proxy` session or other process using the port named in the error, or specify a different `--port` whose preceding port is also available. Don't use port `47010`. |
+| `AZK8S0802` `ClientProxyStartFailed` | Local execution permissions, architecture, process policy, or endpoint security blocked the local proxy process from starting. | Correct the local execution permissions or endpoint-security policy. |
+| `AZK8S0803` `ClientProxyConfigCreateFailed` | Local storage, file permissions, file locking, or endpoint security blocked replacement of the local proxy configuration. | Correct local storage or file permissions, close any process locking the file, and don't share the configuration. |
+| `AZK8S0804` `ClientProxyClosed` | The local proxy process encountered a runtime, capacity, configuration, network, credential, or endpoint-security failure. | Review sanitized `--debug` output and local process-security events, then follow Cluster Connect troubleshooting. |
+| `AZK8S0805` `ClusterCredentialsGetFailed` | Authentication, Azure RBAC, disconnected agents, disabled Cluster Connect, or service health blocked retrieval of Cluster Connect credentials. | Verify authentication, the required Cluster Connect roles, connected state, and feature enablement. |
 
 ## Contact support
 
