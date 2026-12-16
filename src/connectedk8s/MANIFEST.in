@@ -1,2 +1,1 @@
 include HISTORY.rst
-recursive-include azext_connectedk8s/skills *.json
