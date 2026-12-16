@@ -10,14 +10,40 @@ jobs:
     vmImage: 'ubuntu-latest'
   steps:
   - bash: |
-      echo "Installing helm3"
-      curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3
-      chmod 700 get_helm.sh
-      ./get_helm.sh --version v3.6.3
+      set -euo pipefail
+      helm_archive="$(mktemp)"
+      helm_binary="$(mktemp)"
+      kubectl_binary="$(mktemp)"
+      trap 'rm -f -- "$helm_archive" "$helm_binary" "$kubectl_binary"' EXIT
+
+      helm_version="v3.6.3"
+      echo "Installing Helm ${helm_version}"
+      curl -fsSL --retry 3 -o "$helm_archive" "https://get.helm.sh/helm-${helm_version}-linux-amd64.tar.gz"
+      helm_checksum="$(curl -fsSL --retry 3 "https://get.helm.sh/helm-${helm_version}-linux-amd64.tar.gz.sha256sum")"
+      helm_checksum="${helm_checksum%%[[:space:]]*}"
+      if [[ ! "$helm_checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo "Invalid checksum for Helm ${helm_version}" >&2
+        exit 1
+      fi
+      printf '%s  %s\n' "$helm_checksum" "$helm_archive" | sha256sum --check -
+      tar -xzf "$helm_archive" -O linux-amd64/helm > "$helm_binary"
+      sudo install -m 0755 "$helm_binary" /usr/local/bin/helm
+      helm version --short
+
       echo "Installing kubectl"
-      curl -LO "https://storage.googleapis.com/kubernetes-release/release/$(curl -s https://storage.googleapis.com/kubernetes-release/release/stable.txt)/bin/linux/amd64/kubectl"
-      chmod +x ./kubectl
-      sudo mv ./kubectl /usr/local/bin/kubectl
+      kubectl_version="$(curl -fsSL --retry 3 https://dl.k8s.io/release/stable.txt)"
+      if [[ ! "$kubectl_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Invalid kubectl stable version: ${kubectl_version}" >&2
+        exit 1
+      fi
+      curl -fsSL --retry 3 -o "$kubectl_binary" "https://dl.k8s.io/release/${kubectl_version}/bin/linux/amd64/kubectl"
+      kubectl_checksum="$(curl -fsSL --retry 3 "https://dl.k8s.io/release/${kubectl_version}/bin/linux/amd64/kubectl.sha256")"
+      if [[ ! "$kubectl_checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo "Invalid checksum for kubectl ${kubectl_version}" >&2
+        exit 1
+      fi
+      printf '%s  %s\n' "$kubectl_checksum" "$kubectl_binary" | sha256sum --check -
+      sudo install -m 0755 "$kubectl_binary" /usr/local/bin/kubectl
       kubectl version --client
     displayName: "Setup the VM with helm3 and kubectl"
 
@@ -67,30 +93,70 @@ jobs:
     displayName: "Generate a settings.json file"
 
   - bash : |
-      echo "Downloading the kind script"
-      # Get the latest version tag and download
-      LATEST_KIND_VERSION=$(curl -s https://api.github.com/repos/kubernetes-sigs/kind/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-      curl -Lo ./kind "https://kind.sigs.k8s.io/dl/${LATEST_KIND_VERSION}/kind-linux-amd64"
-      chmod +x ./kind
-      ./kind create cluster
+      set -euo pipefail
+      kind_binary="$(mktemp)"
+      trap 'rm -f -- "$kind_binary"' EXIT
+      kind_version="v0.33.0"
+      echo "Installing KIND ${kind_version}"
+      curl -fsSL --retry 3 -o "$kind_binary" "https://github.com/kubernetes-sigs/kind/releases/download/${kind_version}/kind-linux-amd64"
+      printf '%s  %s\n' 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d' "$kind_binary" | sha256sum --check -
+      chmod +x "$kind_binary"
+      "$kind_binary" version
+      "$kind_binary" create cluster
     displayName: "Create and Start the Kind cluster"
   - bash: |
-      curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+      set -euo pipefail
+      installer="$(mktemp)"
+      trap 'rm -f -- "$installer"' EXIT
+      curl -fsSL --retry 3 -o "$installer" https://aka.ms/InstallAzureCLIDeb
+      IFS= read -r first_line < "$installer"
+      if [[ "$first_line" != '#!/usr/bin/env bash' && "$first_line" != '#!/bin/bash' ]]; then
+        echo "Unexpected Azure CLI installer format" >&2
+        exit 1
+      fi
+      bash -n "$installer"
+      sudo bash "$installer"
     displayName: "Upgrade az to latest version"
 
   - ${{ if not(eq(parameters.useHelm4, true)) }}:
     - bash: |
-        curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3
-        chmod 700 get_helm.sh
-        ./get_helm.sh --version v3.6.3
+        set -euo pipefail
+        helm_archive="$(mktemp)"
+        helm_binary="$(mktemp)"
+        trap 'rm -f -- "$helm_archive" "$helm_binary"' EXIT
+        helm_version="v3.6.3"
+        echo "Installing Helm ${helm_version}"
+        curl -fsSL --retry 3 -o "$helm_archive" "https://get.helm.sh/helm-${helm_version}-linux-amd64.tar.gz"
+        helm_checksum="$(curl -fsSL --retry 3 "https://get.helm.sh/helm-${helm_version}-linux-amd64.tar.gz.sha256sum")"
+        helm_checksum="${helm_checksum%%[[:space:]]*}"
+        if [[ ! "$helm_checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+          echo "Invalid checksum for Helm ${helm_version}" >&2
+          exit 1
+        fi
+        printf '%s  %s\n' "$helm_checksum" "$helm_archive" | sha256sum --check -
+        tar -xzf "$helm_archive" -O linux-amd64/helm > "$helm_binary"
+        sudo install -m 0755 "$helm_binary" /usr/local/bin/helm
+        helm version --short
       displayName: "Install Helm 3"
 
   - ${{ if eq(parameters.useHelm4, true) }}:
     - bash: |
-        set -ev
-        echo "Installing Helm ${{ parameters.helm4Version }}..."
-        curl -fsSL "https://get.helm.sh/helm-${{ parameters.helm4Version }}-linux-amd64.tar.gz" | tar xz
-        sudo mv linux-amd64/helm /usr/local/bin/helm4
+        set -euo pipefail
+        helm_archive="$(mktemp)"
+        helm_binary="$(mktemp)"
+        trap 'rm -f -- "$helm_archive" "$helm_binary"' EXIT
+        helm_version="${{ parameters.helm4Version }}"
+        echo "Installing Helm ${helm_version}"
+        curl -fsSL --retry 3 -o "$helm_archive" "https://get.helm.sh/helm-${helm_version}-linux-amd64.tar.gz"
+        helm_checksum="$(curl -fsSL --retry 3 "https://get.helm.sh/helm-${helm_version}-linux-amd64.tar.gz.sha256sum")"
+        helm_checksum="${helm_checksum%%[[:space:]]*}"
+        if [[ ! "$helm_checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+          echo "Invalid checksum for Helm ${helm_version}" >&2
+          exit 1
+        fi
+        printf '%s  %s\n' "$helm_checksum" "$helm_archive" | sha256sum --check -
+        tar -xzf "$helm_archive" -O linux-amd64/helm > "$helm_binary"
+        sudo install -m 0755 "$helm_binary" /usr/local/bin/helm4
         helm4 version
         echo "##vso[task.setvariable variable=HELM_CLIENT_PATH]/usr/local/bin/helm4"
       displayName: "Install Helm 4 and set HELM_CLIENT_PATH"
