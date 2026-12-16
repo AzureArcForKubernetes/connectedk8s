@@ -108,27 +108,12 @@ By default the `Test.ps1` script will uninstall any old versions of `k8s-extensi
 .\Test.ps1 -ExtensionType Public -SkipInstall
 ```
 
-## Pipeline tool downloads
+## KIND download
 
 The shared [test template](pipeline/templates/run-test.yml) pins KIND to
 `v0.33.0` (default Kubernetes `1.37.0`) and verifies its SHA-256 digest before
 execution. When updating KIND, update its version and digest together using the
 [official release assets](https://github.com/kubernetes-sigs/kind/releases).
-
-Helm remains at `v3.6.3`, or the existing `helm4Version` parameter (default
-`v4.1.3`) for Helm 4 tests. Helm archives and kubectl binaries are checked
-against their published SHA-256 checksums before installation. kubectl still
-uses the stable release, but its version lookup must return a valid version.
-
-Download steps fail on HTTP errors, use bounded retries, and stop on invalid
-checksums. The official Azure CLI Linux installer is downloaded to a temporary
-file and checked for a Bash shebang and valid shell syntax before execution;
-no independently published installer checksum is verified.
-
-After changing these steps, run `connectedk8s CLI Testing` against the branch
-containing the change, with its pipeline YAML path set to
-`testing/pipeline/k8s-custom-pipelines.yml`. Local syntax or mocked-download
-checks do not replace a successful hosted pipeline run.
 
 ## Cleanup
 To cleanup the AKS and Arc clusters you have provisioned in testing, run
