@@ -8,7 +8,7 @@ import sys
 from base64 import b64decode, b64encode
 from copy import deepcopy
 from types import SimpleNamespace
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
@@ -20,15 +20,17 @@ from azure.cli.core.azclierror import (
     RequiredArgumentMissingError,
     ValidationError,
 )
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from kubernetes.client.exceptions import ApiException
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
 
 from kubernetes.client.models import (
     V1Node,
+    V1NodeCondition,
     V1NodeList,
     V1NodeSpec,
+    V1NodeStatus,
     V1ObjectMeta,
 )
 
@@ -105,6 +107,54 @@ def test_registered_command_handlers_use_telemetry_catch_all(handler):
     assert hasattr(handler, "__wrapped__")
 
 
+def test_get_connectedk8s_reports_resource_not_found(monkeypatch):
+    cmd = _cmd_without_arm_id()
+    client = MagicMock()
+    monkeypatch.setattr(
+        custom.utils, "set_connected_cluster_arm_id_telemetry_context", MagicMock()
+    )
+    source_error = ResourceNotFoundError(
+        "The connected cluster resource could not be found."
+    )
+    client.get.side_effect = source_error
+    reported_error = ArgumentUsageError("[AZK8S0405] resource not found")
+    report_error = MagicMock(return_value=reported_error)
+    monkeypatch.setattr(custom.utils, "report_connectedk8s_error", report_error)
+
+    with pytest.raises(ArgumentUsageError) as raised:
+        custom.get_connectedk8s(cmd, client, "resource-group", "cluster")
+
+    assert raised.value is reported_error
+    report_error.assert_called_once_with(
+        cmd,
+        errors.RESOURCE_NOT_FOUND,
+        exception=source_error,
+        user_fault=True,
+        operation="show",
+        details=str(source_error),
+    )
+
+
+def test_get_connectedk8s_does_not_classify_other_errors_as_resource_not_found(
+    monkeypatch,
+):
+    cmd = _cmd_without_arm_id()
+    client = MagicMock()
+    monkeypatch.setattr(
+        custom.utils, "set_connected_cluster_arm_id_telemetry_context", MagicMock()
+    )
+    source_error = RuntimeError("request failed")
+    client.get.side_effect = source_error
+    report_error = MagicMock()
+    monkeypatch.setattr(custom.utils, "report_connectedk8s_error", report_error)
+
+    with pytest.raises(RuntimeError) as raised:
+        custom.get_connectedk8s.__wrapped__(cmd, client, "resource-group", "cluster")
+
+    assert raised.value is source_error
+    report_error.assert_not_called()
+
+
 def test_telemetry_catch_all_does_not_report_classified_error_twice(monkeypatch):
     expected = custom.AzCLIError("[AZK8S0400] ConnectedClusterCreateFailed")
     report_error = MagicMock()
@@ -125,7 +175,170 @@ def _cmd_without_arm_id():
     return SimpleNamespace(cli_ctx=SimpleNamespace(data={}))
 
 
-def _assert_standardized_telemetry(mock_telemetry, error, user_fault):
+def test_get_cc_resource_returns_none_for_expected_not_found(monkeypatch):
+    response = MagicMock(status_code=404)
+    source_error = HttpResponseError(
+        message="Resource group was not found", response=response
+    )
+    source_error.error = SimpleNamespace(code="ResourceGroupNotFound")
+    client = MagicMock()
+    client.get.side_effect = source_error
+
+    result = custom.get_cc_resource(
+        _cmd_without_arm_id(),
+        client,
+        "resource-group",
+        "cluster",
+        operation="delete",
+        return_if_not_found=True,
+    )
+
+    assert result is None
+
+
+@pytest.mark.parametrize("status_code", [403, 500])
+def test_get_cc_resource_raises_for_non_not_found_errors(monkeypatch, status_code):
+    response = MagicMock(status_code=status_code)
+    source_error = HttpResponseError(message="ARM request failed", response=response)
+    source_error.error = SimpleNamespace(code="ArmRequestFailed")
+    expected_error = RuntimeError("reported")
+    monkeypatch.setattr(
+        custom.utils,
+        "report_connectedk8s_error",
+        MagicMock(return_value=expected_error),
+    )
+    client = MagicMock()
+    client.get.side_effect = source_error
+
+    with pytest.raises(RuntimeError) as raised:
+        custom.get_cc_resource(
+            _cmd_without_arm_id(),
+            client,
+            "resource-group",
+            "cluster",
+            operation="delete",
+            return_if_not_found=True,
+        )
+
+    assert raised.value is expected_error
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_delete_cc_resource_returns_none_when_resource_deleted_concurrently(force):
+    response = MagicMock(status_code=404)
+    source_error = HttpResponseError(message="Resource not found", response=response)
+    source_error.error = SimpleNamespace(code="ResourceNotFound")
+    client = MagicMock()
+    client.begin_delete.side_effect = source_error
+
+    result = custom.delete_cc_resource(
+        _cmd_without_arm_id(),
+        client,
+        "resource-group",
+        "cluster",
+        no_wait=False,
+        force=force,
+    )
+
+    assert result is None
+    client.begin_delete.assert_called_once()
+
+
+@pytest.mark.parametrize("status_code", [403, 500])
+def test_delete_cc_resource_raises_for_non_not_found_errors(monkeypatch, status_code):
+    response = MagicMock(status_code=status_code)
+    source_error = HttpResponseError(message="ARM request failed", response=response)
+    source_error.error = SimpleNamespace(code="ArmRequestFailed")
+    expected_error = RuntimeError("reported")
+    monkeypatch.setattr(
+        custom.utils,
+        "report_connectedk8s_error",
+        MagicMock(return_value=expected_error),
+    )
+    client = MagicMock()
+    client.begin_delete.side_effect = source_error
+
+    with pytest.raises(RuntimeError) as raised:
+        custom.delete_cc_resource(
+            _cmd_without_arm_id(),
+            client,
+            "resource-group",
+            "cluster",
+            no_wait=False,
+        )
+
+    assert raised.value is expected_error
+
+
+def test_delete_cleans_up_agents_when_arm_resource_is_missing(monkeypatch):
+    cmd = _cmd_without_arm_id()
+    client = MagicMock()
+    api_instance = MagicMock()
+    api_instance.read_namespaced_config_map.return_value = SimpleNamespace(
+        data={
+            "AZURE_RESOURCE_GROUP": "resource-group",
+            "AZURE_RESOURCE_NAME": "cluster",
+            "AZURE_SUBSCRIPTION_ID": "subscription",
+        }
+    )
+    get_cc_resource = MagicMock(return_value=None)
+    delete_cc_resource = MagicMock()
+    delete_arc_agents = MagicMock()
+
+    monkeypatch.setattr(
+        custom.utils, "set_connected_cluster_arm_id_telemetry_context", MagicMock()
+    )
+    monkeypatch.setattr(custom.utils, "user_confirmation", MagicMock())
+    monkeypatch.setattr(custom, "get_cc_resource", get_cc_resource)
+    monkeypatch.setattr(
+        custom, "send_cloud_telemetry", MagicMock(return_value="AzureCloud")
+    )
+    monkeypatch.setattr(custom, "set_kube_config", MagicMock(return_value="config"))
+    monkeypatch.setattr(custom, "load_kube_config", MagicMock())
+    monkeypatch.setattr(custom, "check_kube_connection", MagicMock())
+    monkeypatch.setattr(
+        custom, "get_helm_client_location", MagicMock(return_value="helm")
+    )
+    monkeypatch.setattr(
+        custom.utils,
+        "get_release_namespace",
+        MagicMock(return_value="azure-arc"),
+    )
+    monkeypatch.setattr(
+        custom.kube_client, "CoreV1Api", MagicMock(return_value=api_instance)
+    )
+    monkeypatch.setattr(
+        custom.utils, "validate_node_api_response", MagicMock(return_value=[])
+    )
+    monkeypatch.setattr(custom, "check_arm64_node", MagicMock(return_value=False))
+    monkeypatch.setattr(
+        custom.containerinsightsutils,
+        "remove_container_insights_proxy_bypass_configmap",
+        MagicMock(),
+    )
+    monkeypatch.setattr(
+        custom, "get_subscription_id", MagicMock(return_value="subscription")
+    )
+    monkeypatch.setattr(custom, "check_proxy_kubeconfig", MagicMock(return_value=False))
+    monkeypatch.setattr(custom, "delete_cc_resource", delete_cc_resource)
+    monkeypatch.setattr(custom.utils, "delete_arc_agents", delete_arc_agents)
+
+    custom.delete_connectedk8s(
+        cmd,
+        client,
+        "resource-group",
+        "cluster",
+        yes=True,
+    )
+
+    assert get_cc_resource.call_args.kwargs["return_if_not_found"] is True
+    delete_cc_resource.assert_not_called()
+    delete_arc_agents.assert_called_once()
+
+
+def _assert_standardized_telemetry(
+    mock_telemetry, error, user_fault, extension_event_count=1
+):
     _, properties = mock_telemetry.add_extension_event.call_args.args
     assert properties["Context.Default.AzureCLI.errorCode"] == error.code
     assert properties["Context.Default.AzureCLI.errorName"] == error.name
@@ -134,7 +347,7 @@ def _assert_standardized_telemetry(mock_telemetry, error, user_fault):
         mock_telemetry.set_exception.call_args.kwargs["summary"]
         == properties["Context.Default.AzureCLI.errorMessage"]
     )
-    mock_telemetry.add_extension_event.assert_called_once()
+    assert mock_telemetry.add_extension_event.call_count == extension_event_count
     mock_telemetry.set_exception.assert_called_once()
     if user_fault:
         mock_telemetry.set_user_fault.assert_called_once_with()
@@ -243,6 +456,63 @@ def test_update_reports_standardized_parameter_errors(
 
     assert str(raised.value).startswith(f"[{error.code}] {error.name}:")
     _assert_standardized_telemetry(mock_telemetry, error, True)
+
+
+def test_update_reports_missing_self_hosted_issuer(monkeypatch):
+    cmd = _cmd_without_arm_id()
+    connected_cluster = SimpleNamespace(
+        kind=None,
+        id="/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Kubernetes/connectedClusters/cluster",
+        distribution=consts.Public_Cloud_Distribution_List[0],
+        infrastructure=None,
+    )
+    monkeypatch.setattr(
+        custom, "send_cloud_telemetry", MagicMock(return_value="AzureCloud")
+    )
+    monkeypatch.setattr(custom, "set_kube_config", lambda value: value)
+    monkeypatch.setattr(custom, "escape_proxy_settings", lambda value: value)
+    monkeypatch.setattr(custom.utils, "get_subscription_id", lambda _cli_ctx: "sub")
+    monkeypatch.setattr(
+        custom,
+        "add_config_protected_settings",
+        MagicMock(return_value=({}, {}, {})),
+    )
+    monkeypatch.setattr(custom, "load_kube_config", MagicMock())
+    monkeypatch.setattr(custom, "check_kube_connection", MagicMock(return_value="1.30"))
+    monkeypatch.setattr(
+        custom, "get_helm_client_location", MagicMock(return_value="/usr/bin/helm")
+    )
+    monkeypatch.setattr(
+        custom, "validate_release_namespace", MagicMock(return_value="azure-arc")
+    )
+    monkeypatch.setattr(
+        custom, "resolve_arc_proxy_bypass", MagicMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        custom, "get_cc_resource", MagicMock(return_value=connected_cluster)
+    )
+    mock_telemetry = MagicMock()
+    monkeypatch.setattr(custom.utils, "telemetry", mock_telemetry)
+
+    with pytest.raises(custom.InvalidArgumentValueError) as raised:
+        custom.update_connected_cluster(
+            cmd,
+            MagicMock(),
+            "resource-group",
+            "cluster",
+            enable_oidc_issuer=True,
+            enable_workload_identity=True,
+            yes=True,
+        )
+
+    assert str(raised.value).startswith("[AZK8S0100] InvalidArgumentValue:")
+    assert "Self hosted issuer is required" in str(raised.value)
+    _assert_standardized_telemetry(
+        mock_telemetry,
+        custom.errors.INVALID_ARGUMENT_VALUE,
+        True,
+        extension_event_count=2,
+    )
 
 
 def test_proxy_cert_path_reports_not_found(monkeypatch):
@@ -397,6 +667,42 @@ def test_validate_release_namespace_reports_real_standardized_error(monkeypatch)
     assert "has not been onboarded" in str(raised.value)
     _assert_standardized_telemetry(
         mock_telemetry, custom.errors.RELEASE_NAMESPACE_NOT_FOUND, True
+    )
+
+
+def test_validate_release_namespace_reports_deleted_connected_cluster(monkeypatch):
+    monkeypatch.setattr(
+        custom.utils, "get_release_namespace", MagicMock(return_value="azure-arc")
+    )
+    config_map_api = MagicMock()
+    config_map_api.read_namespaced_config_map.return_value = SimpleNamespace(
+        data={
+            "AZURE_RESOURCE_GROUP": "resource-group",
+            "AZURE_RESOURCE_NAME": "cluster",
+        }
+    )
+    monkeypatch.setattr(custom.kube_client, "CoreV1Api", lambda: config_map_api)
+    monkeypatch.setattr(
+        custom, "connected_cluster_exists", MagicMock(return_value=False)
+    )
+    mock_telemetry = MagicMock()
+    monkeypatch.setattr(custom.utils, "telemetry", mock_telemetry)
+
+    with pytest.raises(ArgumentUsageError) as raised:
+        custom.validate_release_namespace(
+            _cmd_without_arm_id(),
+            MagicMock(),
+            "cluster",
+            "resource-group",
+            None,
+            None,
+            "/usr/bin/helm",
+        )
+
+    assert str(raised.value).startswith("[AZK8S0405] ConnectedClusterResourceNotFound:")
+    assert "There exist no ConnectedCluster resource" in str(raised.value)
+    _assert_standardized_telemetry(
+        mock_telemetry, custom.errors.RESOURCE_NOT_FOUND, True
     )
 
 
@@ -624,9 +930,12 @@ def test_private_key_injection_forwards_command_context(monkeypatch):
         custom.utils.inject_onboarding_private_key_secret("private-key", cmd=cmd)
 
     assert exception_handler.call_args.kwargs["cmd"] is cmd
+    assert exception_handler.call_args.kwargs["summary"] == (
+        "Unable to configure Azure Arc authentication"
+    )
 
 
-def test_private_key_injection_patches_existing_secret(monkeypatch):
+def test_private_key_injection_patches_existing_secret(monkeypatch, capsys):
     api_instance = MagicMock()
     api_instance.create_namespaced_secret.side_effect = ApiException(status=409)
     monkeypatch.setattr(
@@ -642,6 +951,10 @@ def test_private_key_injection_patches_existing_secret(monkeypatch):
 
     custom.utils.inject_onboarding_private_key_secret("private-key")
 
+    output = capsys.readouterr().out
+    assert "Configuring Azure Arc authentication." in output
+    assert "private key" not in output
+    assert "private-key" not in output
     api_instance.patch_namespaced_secret.assert_called_once()
     name, namespace, body = api_instance.patch_namespaced_secret.call_args.args
     assert name == consts.Onboarding_PrivateKey_Secret_Name
@@ -733,6 +1046,22 @@ def onboarding_access_context(monkeypatch):
         "get_metadata": {},
     }.items():
         monkeypatch.setattr(custom.utils, name, MagicMock(return_value=value))
+    provider_client = MagicMock()
+    provider_client.get.return_value = SimpleNamespace(
+        resource_types=[
+            SimpleNamespace(
+                resource_type="connectedClusters", locations=["East US", "West US"]
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        custom.utils,
+        "resource_providers_client",
+        MagicMock(return_value=provider_client),
+    )
+    monkeypatch.setattr(
+        custom.utils, "get_subscription_id", lambda _cli_ctx: "subscription"
+    )
     monkeypatch.setattr(custom.config, "load_kube_config", MagicMock())
     version_api = MagicMock()
     version_api.get_code.return_value.git_version = "v1.30.0"
@@ -755,6 +1084,168 @@ def onboarding_access_context(monkeypatch):
         helm_install=helm_install,
         version_api=version_api,
     )
+
+
+@pytest.mark.parametrize("custom_token_passed", [False, True])
+@pytest.mark.parametrize("skip_diagnostics", [False, True])
+def test_onboarding_invalid_location_precedes_cluster_work(
+    onboarding_access_context, monkeypatch, custom_token_passed, skip_diagnostics
+):
+    ctx = onboarding_access_context
+    monkeypatch.setenv("AZURE_SUBSCRIPTION_ID", "subscription")
+    monkeypatch.setattr(
+        custom.utils,
+        "validate_custom_token",
+        MagicMock(return_value=(custom_token_passed, "invalid-region")),
+    )
+    monkeypatch.delenv("AZURE_LOCAL_DISCONNECTED", raising=False)
+    ctx.core_api.list_node.return_value = V1NodeList(
+        items=[create_node(labels={"kubernetes.io/os": "linux"})]
+    )
+    monkeypatch.setattr(
+        custom.utils,
+        "create_folder_diagnosticlogs",
+        MagicMock(return_value=("diagnostic-logs", True)),
+    )
+    monkeypatch.setattr(custom.precheckutils, "fetching_cli_output_logs", MagicMock())
+    monkeypatch.setattr(custom.precheckutils, "diagnoser_output", [])
+    diagnostics = MagicMock(return_value=("Failed", True))
+    diagnostic_helm = MagicMock()
+    monkeypatch.setattr(
+        custom.precheckutils, "fetch_diagnostic_checks_results", diagnostics
+    )
+    monkeypatch.setattr(
+        custom.precheckutils,
+        "helm_install_release_cluster_diagnostic_checks",
+        diagnostic_helm,
+    )
+
+    with pytest.raises(custom.InvalidArgumentValueError, match=r"\[AZK8S0104\]"):
+        custom.create_connectedk8s(
+            ctx.cmd,
+            MagicMock(),
+            "rg",
+            "cluster",
+            location="invalid-region",
+            infrastructure="azure_stack_hci" if skip_diagnostics else "generic",
+            distribution="aks_edge_k3s" if skip_diagnostics else "generic",
+        )
+
+    custom.set_kube_config.assert_not_called()
+    custom.config.load_kube_config.assert_not_called()
+    ctx.version_api.get_code.assert_not_called()
+    ctx.core_api.list_node.assert_not_called()
+    custom.get_kubectl_client_location.assert_not_called()
+    custom.get_helm_client_location.assert_not_called()
+    diagnostics.assert_not_called()
+    diagnostic_helm.assert_not_called()
+    ctx.helm_install.assert_not_called()
+    ctx.telemetry.set_exception.assert_called_once()
+    assert (
+        ctx.telemetry.add_extension_event.call_args.args[1][
+            custom.consts.Telemetry_Error_Code_Key
+        ]
+        == "AZK8S0104"
+    )
+
+
+@pytest.mark.parametrize("location", ["eastus", "EASTUS"])
+def test_onboarding_valid_location_continues_through_prediagnostics(
+    onboarding_access_context, monkeypatch, location
+):
+    ctx = onboarding_access_context
+    monkeypatch.delenv("AZURE_LOCAL_DISCONNECTED", raising=False)
+    monkeypatch.setattr(
+        custom.utils,
+        "validate_custom_token",
+        MagicMock(return_value=(False, location)),
+    )
+    ctx.core_api.list_node.return_value = V1NodeList(
+        items=[create_node(labels={"kubernetes.io/os": "linux"})]
+    )
+    monkeypatch.setattr(
+        custom.utils,
+        "create_folder_diagnosticlogs",
+        MagicMock(return_value=("diagnostic-logs", True)),
+    )
+    diagnostics = MagicMock(return_value=(consts.Diagnostic_Check_Passed, True))
+    monkeypatch.setattr(
+        custom.precheckutils, "fetch_diagnostic_checks_results", diagnostics
+    )
+    monkeypatch.setattr(custom.precheckutils, "fetching_cli_output_logs", MagicMock())
+    monkeypatch.setattr(custom.precheckutils, "diagnoser_output", [])
+    workflow = MagicMock()
+    validate_location = MagicMock(wraps=custom.utils.validate_connect_rp_location)
+    monkeypatch.setattr(custom.utils, "validate_connect_rp_location", validate_location)
+    workflow.attach_mock(validate_location, "validate_location")
+    workflow.attach_mock(custom.config.load_kube_config, "load_kube_config")
+    workflow.attach_mock(diagnostics, "diagnostics")
+    workflow.attach_mock(ctx.permission, "check_permission")
+
+    # Stop at the existing post-diagnostics permission guard, before agent installation.
+    with pytest.raises(ValidationError, match="ClusterRoleBindingCreateForbidden"):
+        custom.create_connectedk8s(
+            ctx.cmd, MagicMock(), "rg", "cluster", location=location
+        )
+
+    validate_location.assert_called_once_with(ctx.cmd, location)
+    custom.config.load_kube_config.assert_called_once()
+    diagnostics.assert_called_once()
+    assert diagnostics.call_args.args[7] == location
+    ctx.permission.assert_called_once()
+    assert [call[0] for call in workflow.mock_calls] == [
+        "validate_location",
+        "load_kube_config",
+        "diagnostics",
+        "check_permission",
+    ]
+
+
+def test_onboarding_reports_cluster_info_when_prediagnostics_fail(
+    onboarding_access_context, monkeypatch
+):
+    ctx = onboarding_access_context
+    monkeypatch.delenv("AZURE_LOCAL_DISCONNECTED", raising=False)
+    ctx.core_api.list_node.return_value = V1NodeList(
+        items=[
+            create_node(
+                labels={
+                    "kubernetes.io/os": "linux",
+                    "snap.microk8s.io/cluster": "true",
+                }
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        custom.utils,
+        "create_folder_diagnosticlogs",
+        MagicMock(return_value=("diagnostic-logs", True)),
+    )
+    monkeypatch.setattr(
+        custom.precheckutils,
+        "fetch_diagnostic_checks_results",
+        MagicMock(return_value=(consts.Diagnostic_Check_Incomplete, True)),
+    )
+    monkeypatch.setattr(custom.precheckutils, "fetching_cli_output_logs", MagicMock())
+    monkeypatch.setattr(custom.precheckutils, "diagnoser_output", [])
+
+    with pytest.raises(ValidationError, match="PrediagnosticsIncomplete"):
+        custom.create_connectedk8s(ctx.cmd, MagicMock(), "rg", "cluster")
+
+    cluster_info_events = [
+        call.args[1]
+        for call in ctx.telemetry.add_extension_event.call_args_list
+        if "Context.Default.AzureCLI.KubernetesVersion" in call.args[1]
+    ]
+    assert len(cluster_info_events) == 1
+    assert cluster_info_events[0]["Context.Default.AzureCLI.KubernetesVersion"] == (
+        "v1.30.0"
+    )
+    assert cluster_info_events[0]["Context.Default.AzureCLI.KubernetesDistro"] == (
+        "microk8s"
+    )
+    assert "Context.Default.AzureCLI.KubernetesInfra" in cluster_info_events[0]
+    ctx.permission.assert_not_called()
 
 
 @pytest.mark.parametrize("node_os", ["linux", "windows"])
@@ -799,6 +1290,51 @@ def test_onboarding_permission_failure_emits_one_fault(
         if custom.consts.Telemetry_Warning_Code_Key in call.args[1]
     ]
     assert len(warning_events) == (0 if node_os == "linux" else 1)
+    if node_os == "windows":
+        assert warning_events[0][custom.consts.Telemetry_Warning_Code_Key] == (
+            custom.errors.LINUX_NODE_NOT_FOUND.code
+        )
+
+
+@pytest.mark.parametrize("ready_status", ["False", "Unknown"])
+def test_onboarding_warns_when_linux_nodes_are_not_ready_and_continues(
+    onboarding_access_context, ready_status
+):
+    ctx = onboarding_access_context
+    ctx.core_api.list_node.return_value = V1NodeList(
+        items=[
+            create_node(
+                labels={"kubernetes.io/os": "linux"},
+                conditions=[V1NodeCondition(type="Ready", status=ready_status)],
+            )
+        ]
+    )
+
+    with pytest.raises(ValidationError, match="ClusterRoleBindingCreateForbidden"):
+        custom.create_connectedk8s(
+            ctx.cmd,
+            MagicMock(),
+            "rg",
+            "cluster",
+            infrastructure="azure_stack_hci",
+            distribution="aks_edge_k3s",
+        )
+
+    warning_events = [
+        call.args[1]
+        for call in ctx.telemetry.add_extension_event.call_args_list
+        if custom.consts.Telemetry_Warning_Code_Key in call.args[1]
+    ]
+    assert len(warning_events) == 1
+    assert warning_events[0][custom.consts.Telemetry_Warning_Code_Key] == (
+        custom.errors.LINUX_NODE_NOT_READY.code
+    )
+    assert warning_events[0][custom.consts.Telemetry_Warning_Name_Key] == (
+        custom.errors.LINUX_NODE_NOT_READY.name
+    )
+    ctx.permission.assert_called_once()
+    ctx.telemetry.set_exception.assert_called_once()
+    ctx.helm_install.assert_not_called()
 
 
 @pytest.mark.parametrize("failure_point", ["kubeconfig", "connectivity"])
@@ -830,8 +1366,13 @@ def test_onboarding_cluster_access_failure_is_not_reported_twice(
         assert properties[custom.consts.Telemetry_Error_Http_Status_Code_Key] == 403
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
-def test_private_key_failure_retains_status_and_emits_one_fault(monkeypatch, status):
+@pytest.mark.parametrize(
+    ("status", "existing_secret"),
+    [(401, False), (403, False), (404, False), (429, False), (500, False), (403, True)],
+)
+def test_private_key_failure_retains_status_and_emits_one_fault(
+    monkeypatch, status, existing_secret
+):
     cmd = SimpleNamespace(cli_ctx=SimpleNamespace(data={}))
     telemetry = MagicMock()
     monkeypatch.setattr(custom.utils, "telemetry", telemetry)
@@ -840,7 +1381,11 @@ def test_private_key_failure_retains_status_and_emits_one_fault(monkeypatch, sta
         custom.utils, "ensure_arc_namespace_with_helm_metadata", MagicMock()
     )
     api = MagicMock()
-    api.create_namespaced_secret.side_effect = ApiException(status=status)
+    if existing_secret:
+        api.create_namespaced_secret.side_effect = ApiException(status=409)
+        api.patch_namespaced_secret.side_effect = ApiException(status=status)
+    else:
+        api.create_namespaced_secret.side_effect = ApiException(status=status)
     monkeypatch.setattr(
         custom.utils.kube_client, "CoreV1Api", MagicMock(return_value=api)
     )
@@ -849,7 +1394,13 @@ def test_private_key_failure_retains_status_and_emits_one_fault(monkeypatch, sta
     def inject(cmd):
         custom.utils.inject_onboarding_private_key_secret("private-key", cmd=cmd)
 
-    with pytest.raises(AzCLIError):
+    with pytest.raises(
+        AzCLIError,
+        match=(
+            r"\[AZK8S0208\] AzureArcAuthenticationSetupFailed: "
+            r"Failed to configure Azure Arc authentication\."
+        ),
+    ):
         inject(cmd)
 
     telemetry.set_exception.assert_called_once()
@@ -859,9 +1410,15 @@ def test_private_key_failure_retains_status_and_emits_one_fault(monkeypatch, sta
         properties[custom.consts.Telemetry_Error_Exception_Type_Key] == "ApiException"
     )
     assert properties[custom.consts.Telemetry_Error_Fault_Type_Key] == (
-        custom.errors.KUBERNETES_PRIVATE_KEY_INJECTION_FAILED.fault_type
+        custom.errors.AZURE_ARC_AUTHENTICATION_CONFIGURATION_FAILED.fault_type
     )
-    api.patch_namespaced_secret.assert_not_called()
+    assert properties[custom.consts.Telemetry_Error_Name_Key] == (
+        "AzureArcAuthenticationSetupFailed"
+    )
+    if existing_secret:
+        api.patch_namespaced_secret.assert_called_once()
+    else:
+        api.patch_namespaced_secret.assert_not_called()
 
 
 @pytest.mark.parametrize("check", ["aks", "proxy"])
@@ -983,6 +1540,29 @@ def test_merge_kubernetes_configurations_preserves_current_context_on_refresh(
             "cluster"
         ]["server"]
         == "https://refreshed"
+    )
+
+
+def test_merge_kubernetes_configurations_reports_unexpected_load_as_kubeconfig_failure(
+    monkeypatch,
+):
+    expected = FileOperationError("reported")
+    report_error = MagicMock(return_value=expected)
+    monkeypatch.setattr(
+        custom,
+        "load_kubernetes_configuration",
+        MagicMock(side_effect=RuntimeError("unexpected load failure")),
+    )
+    monkeypatch.setattr(custom.utils, "report_connectedk8s_error", report_error)
+
+    with pytest.raises(FileOperationError) as raised:
+        custom.merge_kubernetes_configurations("existing", "addition", False)
+
+    assert raised.value is expected
+    report_error.assert_called_once()
+    assert report_error.call_args.args[:2] == (
+        None,
+        custom.errors.KUBECONFIG_LOAD_FAILED,
     )
 
 
@@ -1123,10 +1703,76 @@ def create_node(
     provider_id: Optional[str] = None,
     labels: Optional[Dict[str, str]] = None,
     annotations: Optional[Dict[str, str]] = None,
+    conditions: Optional[List[V1NodeCondition]] = None,
 ) -> V1Node:
     spec = V1NodeSpec(provider_id=provider_id)
     metadata = V1ObjectMeta(labels=labels or {}, annotations=annotations or {})
-    return V1Node(spec=spec, metadata=metadata)
+    status = V1NodeStatus(
+        conditions=conditions
+        if conditions is not None
+        else [V1NodeCondition(type="Ready", status="True")]
+    )
+    return V1Node(spec=spec, metadata=metadata, status=status)
+
+
+@pytest.mark.parametrize(
+    "nodes, expected",
+    [
+        (
+            [
+                create_node(
+                    labels={"kubernetes.io/os": "linux"},
+                    conditions=[V1NodeCondition(type="Ready", status="True")],
+                )
+            ],
+            True,
+        ),
+        (
+            [
+                create_node(
+                    labels={"kubernetes.io/os": "linux"},
+                    conditions=[V1NodeCondition(type="Ready", status="False")],
+                )
+            ],
+            False,
+        ),
+        (
+            [
+                create_node(
+                    labels={"kubernetes.io/os": "linux"},
+                    conditions=[V1NodeCondition(type="Ready", status="Unknown")],
+                )
+            ],
+            False,
+        ),
+        (
+            [create_node(labels={"kubernetes.io/os": "linux"}, conditions=[])],
+            False,
+        ),
+        (
+            [
+                create_node(labels={"kubernetes.io/os": "windows"}),
+                create_node(
+                    labels={"kubernetes.io/os": "linux"},
+                    conditions=[V1NodeCondition(type="Ready", status="False")],
+                ),
+            ],
+            False,
+        ),
+        (
+            [
+                create_node(
+                    labels={"kubernetes.io/os": "linux"},
+                    conditions=[V1NodeCondition(type="Ready", status="False")],
+                ),
+                create_node(labels={"kubernetes.io/os": "linux"}),
+            ],
+            True,
+        ),
+    ],
+)
+def test_check_ready_linux_node_returns_expected_status(nodes, expected):
+    assert custom.check_ready_linux_node(V1NodeList(items=nodes)) is expected
 
 
 @pytest.mark.parametrize(

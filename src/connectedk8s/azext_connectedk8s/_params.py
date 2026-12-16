@@ -31,7 +31,6 @@ from ._validators import (
     validate_enable_oidc_issuer_updates,
     validate_gateway_updates,
     validate_private_link_properties,
-    validate_proxy_bypass,
     validate_self_hosted_issuer,
     validate_workload_identity_updates,
 )
@@ -49,7 +48,7 @@ if TYPE_CHECKING:
 features_types = CLIArgumentType(nargs="+", choices=CaseInsensitiveList(Feature_Values))
 
 
-def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # pylint: disable=too-many-statements
+def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:
     pls_arm_id_type = CLIArgumentType(
         options_list=["--private-link-scope-resource-id", "--pls-arm-id"],
         arg_group="PrivateLink",
@@ -98,22 +97,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             "no_proxy",
             options_list=["--proxy-skip-range"],
             arg_group="Proxy",
-            help=(
-                "List of URLs/CIDRs for which proxy should not be used. Replaces the "
-                "proxy skip range while preserving endpoints added through "
-                "--add-proxy-bypass Arc."
-            ),
-        )
-        c.argument(
-            "add_proxy_bypass",
-            options_list=["--add-proxy-bypass"],
-            arg_group="Proxy",
-            validator=validate_proxy_bypass,
-            help=(
-                "Comma-separated list of values that should bypass the proxy. Allowed "
-                "values: Arc (Azure Arc service endpoints), "
-                "Microsoft.AzureMonitor.Containers (Container Insights agent)."
-            ),
+            help="List of URLs/CIDRs for which proxy should not to be used.",
         )
         c.argument(
             "proxy_cert",
@@ -203,12 +187,14 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             options_list=["--enable-oidc-issuer"],
             arg_group="Workload Identity",
             help="Enable creation of OIDC issuer url used for workload identity federation",
+            is_preview=True,
         )
         c.argument(
             "self_hosted_issuer",
             options_list=["--self-hosted-issuer"],
             arg_group="Workload Identity",
             help="Self hosted issuer url for public cloud clusters - AKS, GKE, EKS",
+            is_preview=True,
             validator=validate_self_hosted_issuer,
         )
         c.argument(
@@ -217,6 +203,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             options_list=["--enable-workload-identity", "--enable-wi"],
             arg_group="Workload Identity",
             help="Enable workload identity webhook",
+            is_preview=True,
         )
         c.argument(
             "gateway_resource_id",
@@ -276,34 +263,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             "no_proxy",
             options_list=["--proxy-skip-range"],
             arg_group="Proxy",
-            help=(
-                "List of URLs/CIDRs for which proxy should not be used. Replaces the "
-                "proxy skip range while preserving endpoints added through "
-                "--add-proxy-bypass Arc."
-            ),
-        )
-        c.argument(
-            "add_proxy_bypass",
-            options_list=["--add-proxy-bypass"],
-            arg_group="Proxy",
-            validator=validate_proxy_bypass,
-            help=(
-                "Comma-separated list of values that should bypass the proxy. Allowed "
-                "values: Arc (Azure Arc service endpoints), "
-                "Microsoft.AzureMonitor.Containers (Container Insights agent)."
-            ),
-        )
-        c.argument(
-            "clear_proxy_bypass",
-            options_list=["--clear-proxy-bypass"],
-            arg_group="Proxy",
-            validator=validate_proxy_bypass,
-            help=(
-                "Comma-separated list of values that should stop bypassing the proxy. "
-                "Allowed values: Arc (Azure Arc service endpoints), "
-                "Microsoft.AzureMonitor.Containers (Container Insights agent). "
-                "Clearing Arc keeps entries supplied through --proxy-skip-range."
-            ),
+            help="List of URLs/CIDRs for which proxy should not to be used.",
         )
         c.argument(
             "distribution",
@@ -361,6 +321,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             options_list=["--enable-oidc-issuer"],
             arg_group="Workload Identity",
             help="Enable creation of OIDC issuer url used for workload identity federation",
+            is_preview=True,
             validator=validate_enable_oidc_issuer_updates,
         )
         c.argument(
@@ -368,6 +329,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             options_list=["--self-hosted-issuer"],
             arg_group="Workload Identity",
             help="Self hosted issuer url for public cloud clusters - AKS, GKE, EKS",
+            is_preview=True,
             validator=validate_self_hosted_issuer,
         )
         c.argument(
@@ -376,6 +338,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             options_list=["--enable-workload-identity", "--enable-wi"],
             arg_group="Workload Identity",
             help="Enable workload identity webhook",
+            is_preview=True,
             validator=validate_workload_identity_updates,
         )
         c.argument(
@@ -384,6 +347,7 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             options_list=["--disable-workload-identity", "--disable-wi"],
             arg_group="Workload Identity",
             help="Disable workload identity webhook",
+            is_preview=True,
             validator=validate_workload_identity_updates,
         )
         c.argument(
@@ -626,4 +590,38 @@ def load_arguments(self: Connectedk8sCommandsLoader, _: CLICommand) -> None:  # 
             "skip_ssl_verification",
             action="store_true",
             help="Skip SSL verification for any cluster connection.",
+        )
+        c.argument(
+            "mode",
+            type=str,
+            help="Troubleshooting mode: observe (read-only), recommend (suggest fixes), fix (apply fixes with confirmation), interactive (LLM agent loop)",
+            default="observe",
+            arg_type=get_enum_type(["observe", "recommend", "fix", "interactive"]),
+        )
+        c.argument(
+            "issue",
+            type=str,
+            help="Optional description of the issue you are experiencing",
+            default=None,
+        )
+        c.argument(
+            "llm_endpoint",
+            options_list=["--llm-endpoint"],
+            type=str,
+            help="Azure OpenAI endpoint URL for interactive mode (e.g. https://my-resource.openai.azure.com/)",
+            default=None,
+        )
+        c.argument(
+            "llm_key",
+            options_list=["--llm-key"],
+            type=str,
+            help="API key for the Azure OpenAI endpoint. If not provided, uses your az login credential.",
+            default=None,
+        )
+        c.argument(
+            "llm_model",
+            options_list=["--llm-model"],
+            type=str,
+            help="Model deployment name on the Azure OpenAI endpoint (default: gpt-4o-mini)",
+            default=None,
         )

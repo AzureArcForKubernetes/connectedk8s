@@ -13,7 +13,7 @@ from setuptools import find_packages, setup
 # TODO: Confirm this is the right version number you want and it matches your
 # HISTORY.rst entry.
 
-VERSION = "1.11.3"
+VERSION = "1.10.12"
 
 # The full list of classifiers is available at
 # https://pypi.python.org/pypi?%3Aaction=list_classifiers
@@ -35,6 +35,7 @@ DEPENDENCIES = [
     "pycryptodome==3.20.0",
     "azure-mgmt-hybridcompute==7.0.0",
     "oras==0.2.25",
+    "azure-cli-troubleshoot",
 ]
 
 with open("README.md", "r", encoding="utf-8") as f:
@@ -59,7 +60,7 @@ setup(
     extras_require={
         "linting": [
             "mypy>=1.13.0",
-            "ruff>=0.7.2,<0.16.0",
+            "ruff>=0.7.2",
             "types-jmespath>=1.0.2",
             "types-psutil>=6.1.0",
             "types-pyyaml>=6.0.12",
@@ -71,6 +72,7 @@ setup(
             "azext_metadata.json",
             "troubleshoot_diagnoser_job_with_proxycert_mount.yaml",
             "troubleshoot_diagnoser_job_without_proxycert.yaml",
+            "skills/*.json",
         ]
     },
 )
