@@ -67,12 +67,16 @@ jobs:
     displayName: "Generate a settings.json file"
 
   - bash : |
-      echo "Downloading the kind script"
-      # Get the latest version tag and download
-      LATEST_KIND_VERSION=$(curl -s https://api.github.com/repos/kubernetes-sigs/kind/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-      curl -Lo ./kind "https://kind.sigs.k8s.io/dl/${LATEST_KIND_VERSION}/kind-linux-amd64"
-      chmod +x ./kind
-      ./kind create cluster
+      set -euo pipefail
+      kind_binary="$(mktemp)"
+      trap 'rm -f -- "$kind_binary"' EXIT
+      kind_version="v0.33.0"
+      echo "Installing KIND ${kind_version}"
+      curl -fsSL --retry 3 -o "$kind_binary" "https://github.com/kubernetes-sigs/kind/releases/download/${kind_version}/kind-linux-amd64"
+      printf '%s  %s\n' 'aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d' "$kind_binary" | sha256sum --check -
+      chmod +x "$kind_binary"
+      "$kind_binary" version
+      "$kind_binary" create cluster
     displayName: "Create and Start the Kind cluster"
   - bash: |
       curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
