@@ -108,6 +108,14 @@ By default the `Test.ps1` script will uninstall any old versions of `k8s-extensi
 .\Test.ps1 -ExtensionType Public -SkipInstall
 ```
 
+## Azure CLI source
+
+Source-based pipeline jobs use `CLI_REPO_REF` in
+[k8s-custom-pipelines.yml](pipeline/k8s-custom-pipelines.yml), pinned to
+`azure-cli-2.91.0` to support the existing Python 3.10-3.13 test matrix.
+The moving Azure CLI `dev` branch requires Python 3.11 or newer. Each
+source-based setup checks that `azure.cli.core` imports before continuing.
+
 ## KIND download
 
 The shared [test template](pipeline/templates/run-test.yml) pins KIND to
