@@ -108,6 +108,15 @@ By default the `Test.ps1` script will uninstall any old versions of `k8s-extensi
 .\Test.ps1 -ExtensionType Public -SkipInstall
 ```
 
+## Release validation CLI source
+
+The validation pipeline pins Azure CLI source checkouts through `CLI_REPO_REF`
+in [k8s-custom-pipelines.yml](pipeline/k8s-custom-pipelines.yml). Release 1.11.7
+uses `azure-cli-2.91.0`, which supports the existing Python 3.10-3.13 test matrix.
+The moving Azure CLI `dev` branch requires Python 3.11 or newer and cannot be
+used for the Python 3.10 job. Each source-based setup checks that
+`azure.cli.core` imports successfully before running tests or other checks.
+
 ## Cleanup
 To cleanup the AKS and Arc clusters you have provisioned in testing, run
 ```powershell
