@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import platform
+import re
 import sys
 import time
 from base64 import b64decode, b64encode
@@ -90,29 +91,82 @@ def make_api_call_with_retries(
     cli_error: str,
     clientproxy_process: Popen[bytes],
     correlation_id: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> requests.Response:
-    headers = (
-        {consts.Correlation_Request_Id_Header: correlation_id}
-        if correlation_id
-        else None
-    )
-    for i in range(consts.API_CALL_RETRIES):
-        try:
-            response = requests.request(
-                method, uri, json=data, verify=tls_verify, headers=headers
-            )
-            return response
-        except requests.RequestException as e:
-            # Retry transient request failures while clientproxy is still coming up.
-            time.sleep(5)
-            if i != consts.API_CALL_RETRIES - 1:
-                continue
-            telemetry.set_exception(exception=e, fault_type=fault_type, summary=summary)
-            close_subprocess_and_raise_cli_error(
-                clientproxy_process, cli_error + str(e)
-            )
+    headers: dict[str, str] = dict(extra_headers or {})
+    if correlation_id:
+        headers[consts.Correlation_Request_Id_Header] = correlation_id
+    with requests.Session() as session:
+        # These calls are loopback-only: do not inherit proxy or .netrc settings.
+        session.trust_env = False
+        for i in range(consts.API_CALL_RETRIES):
+            try:
+                return session.request(
+                    method,
+                    uri,
+                    json=data,
+                    verify=tls_verify,
+                    headers=headers or None,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as e:
+                # Retry transient request failures while clientproxy is still coming up.
+                time.sleep(5)
+                if i != consts.API_CALL_RETRIES - 1:
+                    continue
+                telemetry.set_exception(
+                    exception=e, fault_type=fault_type, summary=summary
+                )
+                close_subprocess_and_raise_cli_error(
+                    clientproxy_process, cli_error + str(e)
+                )
 
     assert False
+
+
+def get_proxy_session_credential(kubeconfig: str) -> str | None:
+    """Read the local session credential from the kubeconfig returned by CSP.
+
+    Best effort: returns None for anything unexpected so older client proxies and
+    unusual kubeconfigs keep the previous behavior.
+    """
+    try:
+        config = yaml.safe_load(kubeconfig)
+        if not isinstance(config, dict):
+            return None
+
+        users = config.get("users") or []
+        current_context = config.get("current-context")
+        context = next(
+            (
+                entry.get("context") or {}
+                for entry in config.get("contexts") or []
+                if entry.get("name") == current_context
+            ),
+            None,
+        )
+        if context is not None:
+            user = next(
+                (
+                    entry.get("user")
+                    for entry in users
+                    if entry.get("name") == context.get("user")
+                ),
+                None,
+            )
+        elif len(users) == 1 and len(config.get("clusters") or []) == 1:
+            user = users[0].get("user")
+        else:
+            return None
+
+        credential = user.get("token") if isinstance(user, dict) else None
+    except (yaml.YAMLError, AttributeError, TypeError):
+        return None
+
+    # CSP encodes 32 bytes as unpadded base64url. Do not send legacy placeholders.
+    if isinstance(credential, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", credential):
+        return credential
+    return None
 
 
 def fetch_pop_publickey_kid(

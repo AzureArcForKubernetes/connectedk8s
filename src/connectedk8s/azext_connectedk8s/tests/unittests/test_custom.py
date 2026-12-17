@@ -1642,7 +1642,7 @@ def test_client_side_proxy_updates_kubeconfig_after_reregistration(monkeypatch, 
     )
     monkeypatch.setattr(custom, "print_or_merge_credentials", merge_credentials)
 
-    hc_expiry, _, returned_process = custom.client_side_proxy(
+    hc_expiry, _, returned_process, session_credential = custom.client_side_proxy(
         MagicMock(),
         "tenant",
         MagicMock(),
@@ -1661,6 +1661,7 @@ def test_client_side_proxy_updates_kubeconfig_after_reregistration(monkeypatch, 
 
     assert hc_expiry == 123
     assert returned_process is process
+    assert session_credential is None
     merge_credentials.assert_called_once_with(
         "kubeconfig", "apiVersion: v1", True, "proxy-context", False
     )
@@ -1670,6 +1671,7 @@ def test_client_side_proxy_updates_kubeconfig_after_reregistration(monkeypatch, 
 def test_client_side_proxy_does_not_merge_on_access_token_only_refresh(monkeypatch):
     process = MagicMock()
     merge_credentials = MagicMock()
+    credential = "A" * 43
 
     monkeypatch.setattr(custom, "get_subscription_id", MagicMock(return_value="sub"))
     monkeypatch.setattr(
@@ -1679,7 +1681,7 @@ def test_client_side_proxy_does_not_merge_on_access_token_only_refresh(monkeypat
     )
     monkeypatch.setattr(custom, "print_or_merge_credentials", merge_credentials)
 
-    _, at_expiry, returned_process = custom.client_side_proxy(
+    _, at_expiry, returned_process, session_credential = custom.client_side_proxy(
         MagicMock(),
         "tenant",
         MagicMock(),
@@ -1691,12 +1693,140 @@ def test_client_side_proxy_does_not_merge_on_access_token_only_refresh(monkeypat
         47011,
         False,
         clientproxy_process=process,
+        session_credential=credential,
     )
 
     assert at_expiry == 456
     assert returned_process is process
+    assert session_credential == credential
     merge_credentials.assert_not_called()
     process.terminate.assert_not_called()
+
+
+def test_client_side_proxy_main_sends_latest_credential_on_hc_refresh(monkeypatch):
+    initial = "A" * 43
+    replacement = "B" * 42 + "A"
+    process = MagicMock()
+    process.poll.return_value = None
+    merge_credentials = MagicMock()
+    refresh_window = consts.CSP_REFRESH_TIME
+
+    def kubeconfig_response(credential):
+        config = json.dumps(
+            {
+                "current-context": "proxy",
+                "contexts": [{"name": "proxy", "context": {"user": "proxy-user"}}],
+                "users": [
+                    {"name": "other-user", "user": {"token": "C" * 42 + "A"}},
+                    {"name": "proxy-user", "user": {"token": credential}},
+                ],
+            }
+        )
+        return SimpleNamespace(
+            text=json.dumps(
+                {"kubeconfigs": [{"value": b64encode(config.encode()).decode()}]}
+            )
+        )
+
+    request = MagicMock(
+        side_effect=[
+            kubeconfig_response(initial),
+            kubeconfig_response(replacement),
+            kubeconfig_response(replacement),
+        ]
+    )
+    monkeypatch.setattr(custom, "get_subscription_id", MagicMock(return_value="sub"))
+    monkeypatch.setattr(custom, "Popen", MagicMock(return_value=process))
+    monkeypatch.setattr(
+        custom,
+        "time",
+        SimpleNamespace(
+            sleep=MagicMock(side_effect=[None, None, None, KeyboardInterrupt]),
+            time=MagicMock(side_effect=[10, 10, 20, 30]),
+        ),
+    )
+    monkeypatch.setattr(
+        custom.proxylogic,
+        "handle_post_at_to_csp",
+        MagicMock(side_effect=[refresh_window + 10, refresh_window + 60]),
+    )
+    monkeypatch.setattr(custom.proxylogic, "get_cluster_user_credentials", MagicMock())
+    monkeypatch.setattr(
+        custom.clientproxyutils,
+        "prepare_clientproxy_data",
+        MagicMock(
+            side_effect=[
+                {"hybridConnectionConfig": {"expirationTime": refresh_window + expiry}}
+                for expiry in [20, 30, 40]
+            ]
+        ),
+    )
+    monkeypatch.setattr(custom.clientproxyutils.requests.Session, "request", request)
+    monkeypatch.setattr(custom, "print_or_merge_credentials", merge_credentials)
+
+    with pytest.raises(KeyboardInterrupt):
+        custom.client_side_proxy_main(
+            MagicMock(),
+            "tenant",
+            MagicMock(),
+            "rg",
+            "cluster",
+            ["clientproxy"],
+            47010,
+            47011,
+            False,
+            path="-",
+            correlation_id="test-correlation",
+        )
+
+    assert [
+        call.kwargs["headers"].get("Authorization") for call in request.call_args_list
+    ] == [
+        None,
+        f"Bearer {initial}",
+        f"Bearer {replacement}",
+    ]
+    assert all(
+        call.kwargs["headers"][consts.Correlation_Request_Id_Header]
+        == "test-correlation"
+        for call in request.call_args_list
+    )
+    assert merge_credentials.call_count == 3
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"), [("placeholder", None), ("A" * 43, "A" * 43)]
+)
+def test_get_proxy_session_credential_without_current_context(token, expected):
+    config = json.dumps(
+        {"clusters": [{"name": "proxy"}], "users": [{"user": {"token": token}}]}
+    )
+    assert custom.clientproxyutils.get_proxy_session_credential(config) == expected
+
+
+@pytest.mark.parametrize(
+    "kubeconfig",
+    [
+        "key: [unclosed",
+        "- not a mapping",
+        json.dumps(
+            {
+                "current-context": "proxy",
+                "contexts": [{"name": "proxy", "context": {"cluster": "proxy"}}],
+                "users": [{"name": "proxy", "user": {"token": "A" * 43}}],
+            }
+        ),
+        json.dumps(
+            {
+                "current-context": "proxy",
+                "contexts": [{"name": "proxy", "context": {"user": "proxy"}}],
+                "users": [{"name": "proxy", "user": "not-a-mapping"}],
+            }
+        ),
+    ],
+)
+def test_get_proxy_session_credential_ignores_unexpected_kubeconfig(kubeconfig):
+    assert custom.clientproxyutils.get_proxy_session_credential(kubeconfig) is None
 
 
 def create_node(

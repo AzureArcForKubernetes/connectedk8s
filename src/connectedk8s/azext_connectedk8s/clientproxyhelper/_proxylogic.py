@@ -126,7 +126,13 @@ def post_register_to_proxy(
     cluster_name: str,
     clientproxy_process: Popen[bytes],
     correlation_id: str | None = None,
+    session_credential: str | None = None,
 ) -> Response:
+    extra_headers = (
+        {"Authorization": f"Bearer {session_credential}"}
+        if token is None and session_credential
+        else None
+    )
     if token is not None:
         data["kubeconfigs"][0]["value"] = clientproxyutils.insert_token_in_kubeconfig(
             data, token
@@ -148,5 +154,6 @@ def post_register_to_proxy(
         "Failed to pass hybrid connection details to proxy.",
         clientproxy_process,
         correlation_id=correlation_id,
+        extra_headers=extra_headers,
     )
     return response
