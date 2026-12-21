@@ -167,7 +167,8 @@ def test_make_api_call_with_retries_sends_correlation_header():
     fake_response = MagicMock()
 
     with patch(
-        "azext_connectedk8s.clientproxyhelper._utils.requests.request",
+        "azext_connectedk8s.clientproxyhelper._utils.requests.Session.request",
+        autospec=True,
         return_value=fake_response,
     ) as mock_request:
         result = make_api_call_with_retries(
@@ -184,8 +185,10 @@ def test_make_api_call_with_retries_sends_correlation_header():
 
     assert result is fake_response
     mock_request.assert_called_once()
-    _, kwargs = mock_request.call_args
+    args, kwargs = mock_request.call_args
     assert kwargs["headers"] == {consts.Correlation_Request_Id_Header: cid}
+    assert kwargs["allow_redirects"] is False
+    assert args[0].trust_env is False
 
 
 def test_make_api_call_with_retries_omits_header_when_no_correlation_id():
@@ -193,7 +196,8 @@ def test_make_api_call_with_retries_omits_header_when_no_correlation_id():
     fake_response = MagicMock()
 
     with patch(
-        "azext_connectedk8s.clientproxyhelper._utils.requests.request",
+        "azext_connectedk8s.clientproxyhelper._utils.requests.Session.request",
+        autospec=True,
         return_value=fake_response,
     ) as mock_request:
         make_api_call_with_retries(

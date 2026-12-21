@@ -265,7 +265,7 @@ def test_externally_closed_proxy_uses_azk8s0804(monkeypatch):
     monkeypatch.setattr(
         custom,
         "client_side_proxy",
-        MagicMock(return_value=(100, 100, process)),
+        MagicMock(return_value=(100, 100, process, None)),
     )
     monkeypatch.setattr(custom.time, "sleep", MagicMock())
     monkeypatch.setattr(

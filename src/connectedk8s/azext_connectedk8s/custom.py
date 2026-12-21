@@ -5071,7 +5071,7 @@ def client_side_proxy_main(
     context_name: str | None = None,
     correlation_id: str | None = None,
 ) -> None:
-    hc_expiry, at_expiry, clientproxy_process = client_side_proxy(
+    hc_expiry, at_expiry, clientproxy_process, session_credential = client_side_proxy(
         cmd,
         tenant_id,
         client,
@@ -5099,7 +5099,12 @@ def client_side_proxy_main(
                 flag = ProxyStatus.AccessTokenRefresh
 
             if flag is not None:
-                new_hc_expiry, new_at_expiry, clientproxy_process = client_side_proxy(
+                (
+                    new_hc_expiry,
+                    new_at_expiry,
+                    clientproxy_process,
+                    session_credential,
+                ) = client_side_proxy(
                     cmd,
                     tenant_id,
                     client,
@@ -5115,6 +5120,7 @@ def client_side_proxy_main(
                     context_name=context_name,
                     clientproxy_process=clientproxy_process,
                     correlation_id=correlation_id,
+                    session_credential=session_credential,
                 )
                 if flag == ProxyStatus.HCTokenRefresh:
                     hc_expiry = new_hc_expiry
@@ -5145,7 +5151,8 @@ def client_side_proxy(
     context_name: str | None = None,
     clientproxy_process: Popen[bytes] | None = None,
     correlation_id: str | None = None,
-) -> tuple[int, int, Popen[bytes]]:
+    session_credential: str | None = None,
+) -> tuple[int, int, Popen[bytes], str | None]:
     subscription_id = get_subscription_id(cmd.cli_ctx)
     auth_method = "Token" if token is not None else "AAD"
 
@@ -5223,10 +5230,9 @@ def client_side_proxy(
             cluster_name,
             clientproxy_process,
             correlation_id=correlation_id,
+            session_credential=session_credential,
         )
 
-    if ProxyStatus.should_hc_token_refresh(flag):
-        # Decoding kubeconfig into a string
         try:
             kubeconfig = json.loads(response.text)
         except Exception as e:
@@ -5240,6 +5246,12 @@ def client_side_proxy(
 
         kubeconfig = kubeconfig["kubeconfigs"][0]["value"]
         kubeconfig = b64decode(kubeconfig).decode("utf-8")
+        # Use CSP's response rather than the on-disk context, which may have changed.
+        session_credential = (
+            clientproxyutils.get_proxy_session_credential(kubeconfig)
+            if token is None
+            else None
+        )
 
         try:
             print_or_merge_credentials(
@@ -5277,7 +5289,7 @@ def client_side_proxy(
                 clientproxy_process, "Failed to merge kubeconfig." + str(e)
             )
 
-    return hc_expiry, at_expiry, clientproxy_process
+    return hc_expiry, at_expiry, clientproxy_process, session_credential
 
 
 def check_cl_registration_and_get_oid(
