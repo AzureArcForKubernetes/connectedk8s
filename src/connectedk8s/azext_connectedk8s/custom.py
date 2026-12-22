@@ -59,6 +59,7 @@ import azext_connectedk8s._constants as consts
 import azext_connectedk8s._containerinsightsutils as containerinsightsutils
 import azext_connectedk8s._errors as errors
 import azext_connectedk8s._precheckutils as precheckutils
+import azext_connectedk8s._proxyutils as proxyutils
 import azext_connectedk8s._troubleshootutils as troubleshootutils
 import azext_connectedk8s._utils as utils
 import azext_connectedk8s._validators as validators
@@ -396,6 +397,11 @@ def create_connectedk8s(
 
     print(f"Step: {utils.get_utctimestring()}: Escape Proxy Settings, if passed in")
 
+    proxy_urls = proxyutils.requested_urls(
+        http_proxy,
+        https_proxy,
+        configuration_protected_settings,
+    )
     # Escaping comma, forward slash present in https proxy urls, needed for helm params.
     https_proxy = escape_proxy_settings(https_proxy)
 
@@ -1053,6 +1059,13 @@ def create_connectedk8s(
                     release_namespace,
                     chart_path,
                     cmd,
+                    proxy_urls=proxy_urls,
+                    proxy_settings_changed=bool(
+                        proxy_urls
+                        or no_proxy
+                        or proxy_cert
+                        or configuration_protected_settings.get("proxy")
+                    ),
                 )
             return cc_response
 
@@ -1415,6 +1428,7 @@ def create_connectedk8s(
             onboarding_timeout,
             inject_private_key_via_helm=not use_secret_injection_flow,
             cmd=cmd,
+            proxy_urls=proxy_urls,
         )
     except Exception:  # pylint: disable=broad-except
         # Undo the bypass so a failed onboarding does not leave the cluster changed.
@@ -3169,6 +3183,11 @@ def update_connected_cluster(
     # Setting kubeconfig
     kube_config = set_kube_config(kube_config)
 
+    proxy_urls = proxyutils.requested_urls(
+        http_proxy,
+        https_proxy,
+        configuration_protected_settings,
+    )
     # Escaping comma, forward slash present in https proxy urls, needed for helm params.
     https_proxy = escape_proxy_settings(https_proxy)
 
@@ -3602,6 +3621,11 @@ def update_connected_cluster(
         release_namespace,
         chart_path,
         cmd,
+        proxy_urls=proxy_urls,
+        disable_proxy=disable_proxy,
+        proxy_settings_changed=bool(
+            not proxy_params_unset or configuration_protected_settings.get("proxy")
+        ),
     )
 
     # If we didn't see a terminal agent state, now's the time to throw an error.
@@ -3883,6 +3907,14 @@ def upgrade_agents(
         raise CLIInternalError(
             f"Problem loading the helm existing user supplied values: {e}"
         ) from e
+
+    if proxyutils.uses_external_urls(
+        utils.flatten(existing_user_values)
+    ) and not proxyutils.chart_supports_split(chart_path):
+        raise ValidationError(
+            "The target chart cannot preserve split proxy configuration. "
+            "An ordinary upgrade cannot migrate proxy settings to a legacy chart."
+        )
 
     # Change --timeout format for helm client to understand
     upgrade_timeout = upgrade_timeout + "s"

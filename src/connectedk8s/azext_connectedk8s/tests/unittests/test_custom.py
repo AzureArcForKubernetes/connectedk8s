@@ -2602,6 +2602,41 @@ def proxy_command_environment(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "operation", ["connect", "set", "generic-set", "disable", "unrelated"]
+)
+def test_proxy_flow_is_selected_only_for_explicit_url_changes(
+    proxy_command_environment, operation
+):
+    env = proxy_command_environment
+    raw_url = "http://user:synthetic-password@proxy.example/a,b"
+    if operation == "connect":
+        custom.create_connectedk8s(
+            env.cmd, env.client, "rg", "cluster", http_proxy=raw_url
+        )
+        call = custom.utils.helm_install_release.call_args
+    else:
+        arguments = {
+            "set": {"http_proxy": raw_url},
+            "generic-set": {
+                "configuration_protected_settings": {"proxy": {"http_proxy": raw_url}}
+            },
+            "disable": {"disable_proxy": True},
+            "unrelated": {"auto_upgrade": "false"},
+        }[operation]
+        custom.update_connected_cluster(
+            env.cmd, env.client, "rg", "cluster", **arguments
+        )
+        call = custom.utils.helm_update_agent.call_args
+        assert call.kwargs["disable_proxy"] == (operation == "disable")
+        assert call.kwargs["proxy_settings_changed"] == (operation != "unrelated")
+    assert call.kwargs["proxy_urls"] == (
+        {"global.httpProxy": raw_url}
+        if operation in ("connect", "set", "generic-set")
+        else {}
+    )
+
+
 def _assert_arc_helm_payload(payload, no_proxy, user_no_proxy):
     assert payload["global.noProxy"] == no_proxy.replace(",", r"\,").replace("/", r"\/")
     _assert_arc_result(
@@ -3191,3 +3226,47 @@ def test_manual_upgrade_carries_arc_ownership_and_other_helm_values(
     no_proxy = values["global"]["noProxy"].replace(",", r"\,").replace("/", r"\/")
     assert f"global.noProxy={no_proxy}" in command
     custom.get_all_helm_values.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["legacy", "split", "disabled"])
+@pytest.mark.parametrize("capable", [False, True])
+def test_manual_upgrade_is_a_proxy_no_op(
+    proxy_command_environment, monkeypatch, mode, capable
+):
+    env = proxy_command_environment
+    values = {
+        "global": {
+            "isProxyEnabled": mode != "disabled",
+            "proxyUrlsExternallyManaged": True,
+            "httpProxy": "" if mode == "split" else "http://legacy.example:8080",
+            "httpsProxy": "",
+            "httpProxyConfigured": True,
+            "proxyAuthenticationEnabled": True,
+            "proxySecretRevision": "retained-revision",
+            "noProxy": "existing.internal",
+        }
+    }
+    before = deepcopy(values)
+    custom.utils.get_release_namespace.return_value = "azure-arc"
+    custom.connected_cluster_exists.return_value = True
+    get_values = MagicMock(returncode=0)
+    get_values.communicate.return_value = (json.dumps(values).encode(), b"")
+    upgrade = MagicMock(returncode=0)
+    upgrade.communicate.return_value = (b"{}", b"")
+    popen = MagicMock(side_effect=[get_values, upgrade])
+    monkeypatch.setattr(custom, "Popen", popen)
+    monkeypatch.setattr(custom.proxyutils, "chart_supports_split", lambda _: capable)
+    if mode == "split" and not capable:
+        with pytest.raises(ValidationError, match="cannot preserve"):
+            custom.upgrade_agents(env.cmd, env.client, "rg", "cluster")
+        assert popen.call_count == 1
+        return
+    custom.upgrade_agents(env.cmd, env.client, "rg", "cluster")
+    command = popen.call_args.args[0]
+    for key, value in values["global"].items():
+        if key in ("httpProxy", "httpsProxy", "noProxy"):
+            value = custom.escape_proxy_settings(value)
+        assert f"global.{key}={value}" in command
+    assert values == before
+    custom.kube_client.CoreV1Api().create_namespaced_secret.assert_not_called()
+    custom.kube_client.CoreV1Api().replace_namespaced_secret.assert_not_called()

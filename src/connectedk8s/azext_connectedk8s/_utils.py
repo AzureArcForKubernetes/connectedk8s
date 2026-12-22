@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from subprocess import PIPE, Popen
 from typing import TYPE_CHECKING, Any
 
+import yaml
 from azure.cli.core import get_default_cli, telemetry
 from azure.cli.core.azclierror import (
     AzureInternalError,
@@ -40,6 +41,7 @@ from packaging import version
 
 import azext_connectedk8s._constants as consts
 import azext_connectedk8s._errors as errors
+import azext_connectedk8s._proxyutils as proxyutils
 from azext_connectedk8s._client_factory import (
     cf_resource_groups,
     resource_providers_client,
@@ -2471,7 +2473,16 @@ def helm_install_release(
     onboarding_timeout: str = consts.DEFAULT_MAX_ONBOARDING_TIMEOUT_HELMVALUE_SECONDS,
     inject_private_key_via_helm: bool = True,
     cmd: CLICommand | None = None,
+    proxy_urls: dict[str, str] | None = None,
 ) -> None:
+    if proxy_urls and proxyutils.chart_supports_split(chart_path):
+        ensure_arc_namespace_with_helm_metadata(cmd)
+    helm_content_values = proxyutils.prepare_helm_values(
+        chart_path,
+        helm_content_values,
+        {},
+        proxy_urls=proxy_urls,
+    )
     cmd_helm_install = [
         helm_client_location,
         "upgrade",
@@ -3078,6 +3089,10 @@ def helm_update_agent(
     release_namespace: str,
     chart_path: str,
     cmd: CLICommand | None = None,
+    *,
+    proxy_urls: dict[str, str] | None = None,
+    disable_proxy: bool = False,
+    proxy_settings_changed: bool = True,
 ) -> None:
     cmd_helm_values = [
         helm_client_location,
@@ -3105,14 +3120,47 @@ def helm_update_agent(
         error = process_helm_error_detail(
             error_helm_get_values.decode("ascii", errors="replace")
         )
-        if "forbidden" in error or "timed out waiting for the condition" in error:
-            raise report_connectedk8s_error(
-                cmd,
-                errors.HELM_VALUES_GET_FAILED,
-                exception=Exception(error),
-                user_fault=True,
-                details=error,
-            )
+        with contextlib.suppress(OSError):
+            os.remove(user_values_location)
+        raise report_connectedk8s_error(
+            cmd,
+            errors.HELM_VALUES_GET_FAILED,
+            exception=Exception(error),
+            user_fault="forbidden" in error
+            or "timed out waiting for the condition" in error,
+            details=error,
+        )
+
+    try:
+        with open(user_values_location, encoding="utf-8") as saved_values:
+            try:
+                existing_values = yaml.safe_load(saved_values) or {}
+            except yaml.YAMLError:
+                raise CLIInternalError(
+                    "Unable to parse the saved Helm values."
+                ) from None
+        if not isinstance(existing_values, dict):
+            raise CLIInternalError("Saved Helm values must be a mapping.")
+        helm_content_values = proxyutils.prepare_helm_values(
+            chart_path,
+            helm_content_values,
+            flatten(existing_values),
+            proxy_urls=proxy_urls,
+            disable_proxy=disable_proxy,
+            proxy_settings_changed=proxy_settings_changed,
+        )
+        if all(helm_content_values.get(key) == "" for key in proxyutils.URL_KEYS):
+            global_values = existing_values.get("global") or {}
+            if not isinstance(global_values, dict):
+                raise CLIInternalError("Saved global Helm values must be a mapping.")
+            global_values.pop("httpProxy", None)
+            global_values.pop("httpsProxy", None)
+            with open(user_values_location, "w", encoding="utf-8") as saved_values:
+                yaml.safe_dump(existing_values, saved_values)
+    except (CLIInternalError, ValidationError, OSError):
+        with contextlib.suppress(OSError):
+            os.remove(user_values_location)
+        raise
 
     cmd_helm_upgrade = [
         helm_client_location,

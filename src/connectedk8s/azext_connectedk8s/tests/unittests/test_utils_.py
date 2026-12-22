@@ -1625,7 +1625,7 @@ def test_helm_update_agent_preserves_and_serializes_arc_ownership(
         "connectedk8sCli": {"arcProxyBypass": old_state},
         "unrelated": {"setting": "preserved"},
     }
-    overrides = {"global.isProxyEnabled": "False"}
+    overrides = {}
     if action == "replace":
         new_range = "192.168.0.0/16," + endpoints
         new_state = b64encode(
