@@ -1618,13 +1618,35 @@ def test_client_side_proxy_does_not_rereport_merge_az_cli_error(monkeypatch):
 @pytest.mark.parametrize(
     "flag", [custom.ProxyStatus.HCTokenRefresh, custom.ProxyStatus.AllRefresh]
 )
-def test_client_side_proxy_updates_kubeconfig_after_reregistration(monkeypatch, flag):
+@pytest.mark.parametrize(
+    ("previous", "returned", "rewritten"),
+    [
+        ("A" * 43, "B" * 43, True),
+        ("A" * 43, "A" * 43, False),
+        (None, "placeholder", False),
+    ],
+)
+def test_client_side_proxy_rewrites_kubeconfig_only_when_credential_changes(
+    monkeypatch, flag, previous, returned, rewritten
+):
     process = MagicMock()
+    kubeconfig = custom.yaml.safe_dump(
+        {
+            "current-context": "proxy",
+            "contexts": [{"name": "proxy", "context": {"user": "proxy"}}],
+            "users": [{"name": "proxy", "user": {"token": returned}}],
+        }
+    )
     response = MagicMock()
-    response.text = '{"kubeconfigs": [{"value": "YXBpVmVyc2lvbjogdjE="}]}'
+    response.text = json.dumps(
+        {"kubeconfigs": [{"value": b64encode(kubeconfig.encode()).decode()}]}
+    )
     merge_credentials = MagicMock()
 
     monkeypatch.setattr(custom, "get_subscription_id", MagicMock(return_value="sub"))
+    monkeypatch.setattr(
+        custom.proxylogic, "handle_post_at_to_csp", MagicMock(return_value=456)
+    )
     monkeypatch.setattr(
         custom.proxylogic,
         "get_cluster_user_credentials",
@@ -1653,18 +1675,21 @@ def test_client_side_proxy_updates_kubeconfig_after_reregistration(monkeypatch, 
         47010,
         47011,
         False,
-        token="service-account-token",
         path="kubeconfig",
         context_name="proxy-context",
         clientproxy_process=process,
+        session_credential=previous,
     )
 
     assert hc_expiry == 123
     assert returned_process is process
-    assert session_credential is None
-    merge_credentials.assert_called_once_with(
-        "kubeconfig", "apiVersion: v1", True, "proxy-context", False
-    )
+    assert session_credential == (None if returned == "placeholder" else returned)
+    if rewritten:
+        merge_credentials.assert_called_once_with(
+            "kubeconfig", kubeconfig, True, "proxy-context", False
+        )
+    else:
+        merge_credentials.assert_not_called()
     process.terminate.assert_not_called()
 
 
@@ -1791,7 +1816,7 @@ def test_client_side_proxy_main_sends_latest_credential_on_hc_refresh(monkeypatc
         == "test-correlation"
         for call in request.call_args_list
     )
-    assert merge_credentials.call_count == 3
+    assert merge_credentials.call_count == 2  # first run + the refresh that rotated it
 
 
 @pytest.mark.parametrize(

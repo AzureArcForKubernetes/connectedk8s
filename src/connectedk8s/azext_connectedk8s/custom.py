@@ -5246,6 +5246,7 @@ def client_side_proxy(
 
         kubeconfig = kubeconfig["kubeconfigs"][0]["value"]
         kubeconfig = b64decode(kubeconfig).decode("utf-8")
+        previous_credential = session_credential
         # Use CSP's response rather than the on-disk context, which may have changed.
         session_credential = (
             clientproxyutils.get_proxy_session_credential(kubeconfig)
@@ -5254,13 +5255,18 @@ def client_side_proxy(
         )
 
         try:
-            print_or_merge_credentials(
-                path,
-                kubeconfig,
-                True,
-                context_name,
-                flag == ProxyStatus.FirstRun,
-            )
+            # On refresh, rewrite the kubeconfig only when the session credential changed.
+            if (
+                flag == ProxyStatus.FirstRun
+                or session_credential != previous_credential
+            ):
+                print_or_merge_credentials(
+                    path,
+                    kubeconfig,
+                    True,
+                    context_name,
+                    flag == ProxyStatus.FirstRun,
+                )
             if flag == ProxyStatus.FirstRun:
                 if path != "-":
                     if context_name is None:
