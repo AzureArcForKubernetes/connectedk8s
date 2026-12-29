@@ -2,6 +2,10 @@
 
 Release History
 ===============
+1.11.7
+++++++
+* Write merged kubeconfigs atomically so concurrent readers never see partial updates, preserving file permissions and symbolic links.
+
 1.11.6
 ++++++
 * Update the cluster prediagnostics image to 1.39.3.
