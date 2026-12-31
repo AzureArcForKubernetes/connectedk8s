@@ -171,7 +171,8 @@ def _load_onboarding_key_pair(private_key_pem: str, cmd: CLICommand) -> RsaKey:
         raise utils.report_connectedk8s_error(
             cmd,
             errors.ONBOARDING_IDENTITY_INVALID,
-            details="The onboarding secret must contain a valid RSA private key. The existing secret has not been changed.",
+            details="The onboarding secret must contain a valid RSA private key. "
+            "The existing secret has not been changed.",
         ) from None
 
 
@@ -1233,7 +1234,8 @@ def create_connectedk8s(
             cmd,
             errors.RESOURCE_ALREADY_EXISTS,
             user_fault=True,
-            details="The persisted onboarding identity does not match the existing Azure resource. No ARM PUT was attempted.",
+            details="The persisted onboarding identity does not match the existing Azure resource. "
+            "No ARM PUT was attempted.",
         )
 
     print(f"Step: {utils.get_utctimestring()}: Generating ARM Request Payload")
