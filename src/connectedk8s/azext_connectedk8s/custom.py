@@ -4828,6 +4828,32 @@ def merge_kubernetes_configurations(
             yaml.safe_dump(existing, stream, default_flow_style=False)
             stream.flush()
             os.fsync(stream.fileno())
+        if platform.system() == "Linux":
+            destination_stat = os.stat(destination)
+            temporary_stat = os.stat(temp_path)
+            if (temporary_stat.st_uid, temporary_stat.st_gid) != (
+                destination_stat.st_uid,
+                destination_stat.st_gid,
+            ):
+                os.chown(temp_path, destination_stat.st_uid, destination_stat.st_gid)
+            # Mode copying can activate an inherited named-user ACL. Synchronize
+            # the access ACL first, including removing entries absent on the source.
+            try:
+                access_acl = os.getxattr(destination, "system.posix_acl_access")
+            except OSError as acl_error:
+                if acl_error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                    raise
+                try:
+                    os.removexattr(temp_path, "system.posix_acl_access")
+                except OSError as removal_error:
+                    if removal_error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                        raise
+                    logger.debug(
+                        "No access ACL to remove from temporary kubeconfig: %s",
+                        removal_error,
+                    )
+            else:
+                os.setxattr(temp_path, "system.posix_acl_access", access_acl)
         shutil.copymode(destination, temp_path)
         os.replace(temp_path, destination)
         temp_path = None

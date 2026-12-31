@@ -2,9 +2,11 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License. See License.txt in the project root for license information.
 # --------------------------------------------------------------------------------------------
+import errno
 import json
 import os
 import stat
+import struct
 import sys
 from base64 import b64decode, b64encode
 from copy import deepcopy
@@ -1637,6 +1639,155 @@ def test_merge_kubernetes_configurations_updates_symlink_target_without_replacin
     if link_kind == "chain":
         assert intermediate.is_symlink()
         assert os.readlink(intermediate) == link_target
+
+
+def _posix_acl(named_user_permissions):
+    return struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, permissions, identifier)
+        for tag, permissions, identifier in [
+            (1, 6, 0xFFFFFFFF),
+            (2, named_user_permissions, 65534),
+            (4, 4, 0xFFFFFFFF),
+            (16, 4, 0xFFFFFFFF),
+            (32, 0, 0xFFFFFFFF),
+        ]
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux POSIX access ACLs")
+@pytest.mark.parametrize("original_has_acl", [False, True])
+def test_merge_kubernetes_configurations_does_not_grant_inherited_acl_access(
+    kubeconfig_merge_files, monkeypatch, original_has_acl
+):
+    files = kubeconfig_merge_files
+    files.existing.chmod(0o640)
+    original_acl = _posix_acl(0) if original_has_acl else None
+    try:
+        if original_acl is not None:
+            os.setxattr(files.existing, "system.posix_acl_access", original_acl)
+        os.setxattr(files.existing.parent, "system.posix_acl_default", _posix_acl(4))
+    except OSError as ex:
+        if ex.errno == errno.ENOTSUP:
+            pytest.skip("Filesystem does not support POSIX ACLs")
+        raise
+    replace = custom.os.replace
+    replacements = []
+
+    def verify_acl_before_replace(source, destination):
+        if original_acl is None:
+            with pytest.raises(OSError) as raised:
+                os.getxattr(source, "system.posix_acl_access")
+            assert raised.value.errno == errno.ENODATA
+        else:
+            assert os.getxattr(source, "system.posix_acl_access") == original_acl
+        replacements.append(destination)
+        replace(source, destination)
+
+    monkeypatch.setattr(custom.os, "replace", verify_acl_before_replace)
+    custom.merge_kubernetes_configurations(
+        str(files.existing), str(files.addition), True, set_current_context=False
+    )
+    assert replacements == [str(files.existing.resolve())]
+    assert stat.S_IMODE(files.existing.stat().st_mode) == 0o640
+    assert custom.yaml.safe_load(files.existing.read_text()) == files.expected
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux POSIX access ACLs")
+@pytest.mark.parametrize("operation", ["setxattr", "removexattr"])
+def test_merge_kubernetes_configurations_acl_failure_leaves_original_unchanged(
+    kubeconfig_merge_files, monkeypatch, operation
+):
+    files = kubeconfig_merge_files
+    if operation == "setxattr":
+        os.setxattr(files.existing, "system.posix_acl_access", _posix_acl(0))
+    original = files.existing.read_bytes()
+    telemetry = MagicMock()
+    monkeypatch.setattr(custom, "telemetry", telemetry)
+    monkeypatch.setattr(
+        custom.os,
+        operation,
+        MagicMock(side_effect=PermissionError(errno.EACCES, "ACL preservation denied")),
+    )
+    replace = MagicMock()
+    monkeypatch.setattr(custom.os, "replace", replace)
+    with pytest.raises(custom.CLIInternalError, match="ACL preservation denied"):
+        custom.merge_kubernetes_configurations(
+            str(files.existing), str(files.addition), True, set_current_context=False
+        )
+    assert files.existing.read_bytes() == original
+    assert list(files.existing.parent.iterdir()) == [files.existing]
+    replace.assert_not_called()
+    telemetry.set_exception.assert_called_once()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() != 0,
+    reason="Changing Linux file ownership requires root",
+)
+@pytest.mark.parametrize("uid,gid", [(12345, 12345), (0, 12345), (12345, 0)])
+@pytest.mark.parametrize("original_has_acl", [False, True])
+def test_merge_kubernetes_configurations_preserves_owner_and_group_before_acl_copy(
+    kubeconfig_merge_files, monkeypatch, uid, gid, original_has_acl
+):
+    files = kubeconfig_merge_files
+    os.chown(files.existing, uid, gid)
+    files.existing.chmod(0o640)
+    original_acl = _posix_acl(0) if original_has_acl else None
+    if original_acl is not None:
+        os.setxattr(files.existing, "system.posix_acl_access", original_acl)
+    setxattr = custom.os.setxattr
+
+    def verify_owner_before_acl_copy(path, name, value):
+        metadata = os.stat(path)
+        assert (metadata.st_uid, metadata.st_gid) == (uid, gid)
+        setxattr(path, name, value)
+
+    monkeypatch.setattr(custom.os, "setxattr", verify_owner_before_acl_copy)
+    custom.merge_kubernetes_configurations(
+        str(files.existing), str(files.addition), True, set_current_context=False
+    )
+    metadata = files.existing.stat()
+    assert (metadata.st_uid, metadata.st_gid) == (uid, gid)
+    assert stat.S_IMODE(metadata.st_mode) == 0o640
+    if original_acl is not None:
+        assert os.getxattr(files.existing, "system.posix_acl_access") == original_acl
+    assert custom.yaml.safe_load(files.existing.read_text()) == files.expected
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() != 0,
+    reason="Changing Linux file ownership requires root",
+)
+def test_merge_kubernetes_configurations_ownership_failure_leaves_original_unchanged(
+    kubeconfig_merge_files, monkeypatch
+):
+    files = kubeconfig_merge_files
+    os.chown(files.existing, 12345, 12345)
+    original = files.existing.read_bytes()
+    telemetry = MagicMock()
+    monkeypatch.setattr(custom, "telemetry", telemetry)
+    monkeypatch.setattr(
+        custom.os,
+        "chown",
+        MagicMock(
+            side_effect=PermissionError(errno.EPERM, "Ownership preservation denied")
+        ),
+    )
+    getxattr = MagicMock()
+    replace = MagicMock()
+    monkeypatch.setattr(custom.os, "getxattr", getxattr)
+    monkeypatch.setattr(custom.os, "replace", replace)
+    with pytest.raises(custom.CLIInternalError, match="Ownership preservation denied"):
+        custom.merge_kubernetes_configurations(
+            str(files.existing), str(files.addition), True, set_current_context=False
+        )
+    assert files.existing.read_bytes() == original
+    metadata = files.existing.stat()
+    assert (metadata.st_uid, metadata.st_gid) == (12345, 12345)
+    assert list(files.existing.parent.iterdir()) == [files.existing]
+    getxattr.assert_not_called()
+    replace.assert_not_called()
+    telemetry.set_exception.assert_called_once()
 
 
 @pytest.mark.parametrize("current_context", ["proxy", "other"])
