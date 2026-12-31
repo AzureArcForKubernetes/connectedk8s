@@ -146,6 +146,8 @@ Min_Agent_Version_For_Secret_Injection = "1.35.3"
 Min_Agent_Version_For_Secret_Injection_Preview = "1.35.3-preview"
 # Permanent first-supported chart version; None disables split activation and preservation.
 Min_Agent_Version_For_Split_Proxy_Secrets: str | None = None
+# Temporary private-build gate; clear this before enabling the permanent minimum.
+Test_Chart_Version_For_Split_Proxy_Secrets: str | None = "0.2.9303-dev"
 Stable_Release_Train = "stable"
 Preview_Release_Train = "preview"
 Inject_PrivateKey_Secret_Fault_Type = "inject-private-key-secret-error"

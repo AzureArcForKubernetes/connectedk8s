@@ -35,6 +35,9 @@ def api(monkeypatch):
 @pytest.fixture
 def chart(tmp_path, monkeypatch):
     monkeypatch.setattr(
+        proxy.consts, "Test_Chart_Version_For_Split_Proxy_Secrets", None
+    )
+    monkeypatch.setattr(
         proxy.consts, "Min_Agent_Version_For_Split_Proxy_Secrets", "1.0.0"
     )
     (tmp_path / "Chart.yaml").write_text(
@@ -74,6 +77,66 @@ def existing(mode, gateway=False):
     if mode == "legacy":
         result.update({"global.httpProxy": HTTP, "global.httpsProxy": HTTPS})
     return result
+
+
+@pytest.mark.parametrize("archive", [False, True])
+@pytest.mark.parametrize("gateway", [False, True])
+@pytest.mark.parametrize(
+    "version",
+    [
+        "0.2.9303-dev",
+        "0.2.9302-dev",
+        "0.2.9304-dev",
+        "0.2.9303",
+        "0.2.9303-preview",
+        "999.0.0",
+        None,
+    ],
+)
+def test_private_chart_is_the_only_split_flow(
+    chart, tmp_path, api, monkeypatch, archive, gateway, version
+):
+    monkeypatch.setattr(
+        proxy.consts, "Test_Chart_Version_For_Split_Proxy_Secrets", "0.2.9303-dev"
+    )
+    monkeypatch.setattr(
+        proxy.consts, "Min_Agent_Version_For_Split_Proxy_Secrets", "0.0.0"
+    )
+    path = write_chart_metadata(
+        chart, tmp_path, {"version": version, "appVersion": "0.2.9303-dev"}, archive
+    )
+    saved = existing("disabled", gateway=gateway)
+    result = proxy.prepare_helm_values(
+        path, {}, saved, proxy_urls={"global.httpProxy": HTTP}
+    )
+    eligible = version == "0.2.9303-dev"
+    assert result["global.proxyUrlsExternallyManaged"] is eligible
+    if eligible:
+        secret = api.create_namespaced_secret.call_args.args[1]
+        assert secret.metadata.name == (
+            "upstream-proxy-url-config" if gateway else "proxy-url-config"
+        )
+        assert all(result[key] == "" for key in proxy.URL_KEYS)
+        assert (
+            proxy.prepare_helm_values(
+                path,
+                {},
+                existing("split", gateway=gateway),
+                proxy_settings_changed=False,
+            )
+            == {}
+        )
+    else:
+        api.create_namespaced_secret.assert_not_called()
+        assert result["global.httpProxy"]
+        with pytest.raises(ValidationError, match="cannot preserve"):
+            proxy.prepare_helm_values(
+                path,
+                {},
+                existing("split", gateway=gateway),
+                proxy_settings_changed=False,
+            )
+    api.read_namespaced_secret.assert_not_called()
 
 
 @pytest.mark.parametrize("enabled", [None, False, True, "false", "true"])

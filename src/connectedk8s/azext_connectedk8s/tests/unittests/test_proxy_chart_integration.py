@@ -112,6 +112,9 @@ def agent_chart(tmp_path, monkeypatch):
         pytest.skip("Set CONNECTEDK8S_AGENT_CHART to the split-capable agent chart.")
     source = Path(source).resolve(strict=True)
     monkeypatch.setattr(
+        proxy.consts, "Test_Chart_Version_For_Split_Proxy_Secrets", None
+    )
+    monkeypatch.setattr(
         proxy.consts, "Min_Agent_Version_For_Split_Proxy_Secrets", "0.0.0"
     )
     assert proxy.chart_supports_split(str(source))

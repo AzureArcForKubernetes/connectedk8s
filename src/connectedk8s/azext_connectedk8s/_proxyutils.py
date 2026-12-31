@@ -81,6 +81,9 @@ def chart_supports_split(chart_path: str) -> bool:
         ) from None
     if not isinstance(metadata, dict):
         raise ValidationError("Invalid target chart metadata for proxy compatibility.")
+    test_version = consts.Test_Chart_Version_For_Split_Proxy_Secrets
+    if test_version is not None:
+        return metadata.get("version") == test_version
     minimum = consts.Min_Agent_Version_For_Split_Proxy_Secrets
     if not minimum:
         return False
