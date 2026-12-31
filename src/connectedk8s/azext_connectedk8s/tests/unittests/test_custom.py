@@ -941,7 +941,9 @@ def test_private_key_injection_forwards_command_context(monkeypatch):
 
 
 @pytest.mark.parametrize("create_race", [False, True])
-def test_private_key_injection_preserves_existing_secret(monkeypatch, create_race, capsys):
+def test_private_key_injection_preserves_existing_secret(
+    monkeypatch, create_race, capsys
+):
     api_instance = MagicMock()
     api_instance.create_namespaced_secret.side_effect = ApiException(status=409)
     existing_secret = SimpleNamespace(
@@ -1066,7 +1068,9 @@ def test_stored_onboarding_key_rejects_invalid_data(monkeypatch, data):
     api.read_namespaced_secret.return_value = SimpleNamespace(metadata=None, data=data)
     monkeypatch.setattr(custom.utils.kube_client, "CoreV1Api", lambda: api)
 
-    with pytest.raises(ValidationError, match=r"\[AZK8S0212\] OnboardingIdentityInvalid"):
+    with pytest.raises(
+        ValidationError, match=r"\[AZK8S0212\] OnboardingIdentityInvalid"
+    ):
         custom.utils.get_onboarding_private_key()
 
     api.create_namespaced_secret.assert_not_called()
@@ -3158,7 +3162,9 @@ def test_connect_secret_read_errors_stop_before_arm(proxy_command_environment, s
     env = proxy_command_environment
     env.api.read_namespaced_secret.side_effect = ApiException(status=status)
 
-    with pytest.raises(AzCLIError, match="KubernetesPrivateKeyInjectionFailed"):
+    with pytest.raises(
+        AzCLIError, match=r"\[AZK8S0208\] AzureArcAuthenticationSetupFailed"
+    ):
         custom.create_connectedk8s(env.cmd, env.client, "rg", "cluster")
 
     custom.put_cc_resource.assert_not_called()
